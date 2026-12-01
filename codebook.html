@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="" xml:lang="">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <meta name="author" content="Leo Sun" />
+  <title>Codebook</title>
+  <style>
+    code{white-space: pre-wrap;}
+    span.smallcaps{font-variant: small-caps;}
+    div.columns{display: flex; gap: min(4vw, 1.5em);}
+    div.column{flex: auto; overflow-x: auto;}
+    div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+    /* The extra [class] is a hack that increases specificity enough to
+       override a similar rule in reveal.js */
+    ul.task-list[class]{list-style: none;}
+    ul.task-list li input[type="checkbox"] {
+      font-size: inherit;
+      width: 0.8em;
+      margin: 0 0.8em 0.2em -1.6em;
+      vertical-align: middle;
+    }
+    .display.math{display: block; text-align: center; margin: 0.5rem auto;}
+  </style>
+  
+<style>body{font-family:Arial,sans-serif;max-width:900px;margin:2em auto;line-height:1.45}table{border-collapse:collapse;width:100%;margin:1em 0}th,td{border:1px solid #ccc;padding:6px;vertical-align:top;text-align:left}th{background:#f2f2f2}code{background:#f5f5f5}</style></head>
+<body>
+<header id="title-block-header">
+<h1 class="title">Codebook: Predicting CS:GO Player ADR</h1>
+<p class="author">Leo Sun</p>
+</header>
+<h1 id="overview">Overview</h1>
+<p><strong>Source:</strong> CS:GO Professional Matches dataset (Kaggle,
+compiled from HLTV): <a
+href="https://www.kaggle.com/datasets/mateusdmachado/csgo-professional-matches"
+class="uri">https://www.kaggle.com/datasets/mateusdmachado/csgo-professional-matches</a>.
+Only <code>players.csv</code> is used.</p>
+<p><strong>Final data set:</strong> <code>map_model_data</code> in
+<code>PSTAT131_CSGO_practical_value.Rmd</code>, with
+<code>days_since_last</code> added in the development and test steps.
+There is <strong>one row per player per map played</strong>. The data
+cover 2019 maps from best-of-1, best-of-2 and best-of-3 matches with an
+observed ADR. Each player also needs at least 5 earlier maps with
+observed ADR in the previous 30 days. The final data set has 106,889
+rows: 87,496 for development (January–October 2019) and 19,393 for test
+(November–December 2019).</p>
+<p><strong>History window:</strong> For a map played on day <em>d</em>,
+every “prior 30 days” variable uses that player’s maps from day
+<em>d</em> − 30 up to day <em>d</em> − 1. Maps played on day <em>d</em>
+itself are never included, so the prediction only uses information
+available before the match.</p>
+<h1 id="identifiers-and-match-context">Identifiers and match
+context</h1>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Variable</th>
+<th>Description</th>
+<th>Type</th>
+<th>Values / units</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>date</code></td>
+<td>Date of the match</td>
+<td>Date</td>
+<td>2019-01-01 to 2019-12-31</td>
+</tr>
+<tr class="even">
+<td><code>player_id</code></td>
+<td>HLTV player identifier</td>
+<td>Numeric ID</td>
+<td>Identifier only. Not used as a predictor</td>
+</tr>
+<tr class="odd">
+<td><code>match_id</code></td>
+<td>HLTV match identifier. All maps of one match have the same
+<code>match_id</code></td>
+<td>Numeric ID</td>
+<td>Identifier only. Not used as a predictor</td>
+</tr>
+<tr class="even">
+<td><code>team</code></td>
+<td>Player’s team name</td>
+<td>Text</td>
+<td>Team name as recorded by HLTV. Not used as a predictor</td>
+</tr>
+<tr class="odd">
+<td><code>opponent</code></td>
+<td>Opposing team name</td>
+<td>Text</td>
+<td>Team name as recorded by HLTV. Not used as a predictor</td>
+</tr>
+<tr class="even">
+<td><code>best_of</code></td>
+<td>Match format</td>
+<td>Integer</td>
+<td>1 = best-of-1, 2 = best-of-2, 3 = best-of-3 (best-of-5 matches
+excluded)</td>
+</tr>
+<tr class="odd">
+<td><code>map_slot</code></td>
+<td>Position of the map within the match</td>
+<td>Integer</td>
+<td>1 = first map, 2 = second map, 3 = third map</td>
+</tr>
+<tr class="even">
+<td><code>map</code></td>
+<td>Name of the map played</td>
+<td>Categorical</td>
+<td>Competitive map names as recorded by HLTV (for example Mirage,
+Inferno). Full list: see the “Map representation” figure</td>
+</tr>
+<tr class="odd">
+<td><code>period</code></td>
+<td>Sample period</td>
+<td>Categorical</td>
+<td>“Development: Jan-Oct” = training/validation data; “Test: Nov-Dec” =
+held-out test data</td>
+</tr>
+</tbody>
+</table>
+<h1 id="outcome-and-same-map-statistics">Outcome and same-map
+statistics</h1>
+<p>The statistics below describe the map being predicted. Only
+<code>adr</code> is used, as the outcome. <code>kills</code>,
+<code>deaths</code>, <code>rating</code> and <code>kast</code> from the
+same map are <strong>never</strong> used as predictors; only their
+earlier averages (next section) are.</p>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Variable</th>
+<th>Description</th>
+<th>Type</th>
+<th>Units</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>adr</code></td>
+<td><strong>Outcome.</strong> Average damage per round on this map</td>
+<td>Numeric</td>
+<td>Hit points of damage per round</td>
+</tr>
+<tr class="even">
+<td><code>kills</code></td>
+<td>Kills on this map</td>
+<td>Integer</td>
+<td>Count</td>
+</tr>
+<tr class="odd">
+<td><code>deaths</code></td>
+<td>Deaths on this map</td>
+<td>Integer</td>
+<td>Count</td>
+</tr>
+<tr class="even">
+<td><code>rating</code></td>
+<td>HLTV player rating on this map</td>
+<td>Numeric</td>
+<td>Unitless (1.00 ≈ average)</td>
+</tr>
+<tr class="odd">
+<td><code>kast</code></td>
+<td>Percentage of rounds with a kill, assist, survival or trade</td>
+<td>Numeric</td>
+<td>Percent</td>
+</tr>
+</tbody>
+</table>
+<h1 id="overall-recent-history-all-maps-prior-30-days">Overall recent
+history (all maps, prior 30 days)</h1>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Variable</th>
+<th>Description</th>
+<th>Type</th>
+<th>Units / values</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>prior_maps_30d</code></td>
+<td>Number of the player’s earlier maps in the 30-day window</td>
+<td>Integer</td>
+<td>Count (at least 5 by construction)</td>
+</tr>
+<tr class="even">
+<td><code>prior_adr_30d</code></td>
+<td>Mean ADR over those maps. <strong>This is also the baseline
+prediction</strong></td>
+<td>Numeric</td>
+<td>ADR</td>
+</tr>
+<tr class="odd">
+<td><code>prior_adr_sd_30d</code></td>
+<td>Standard deviation of ADR over those maps (consistency of recent
+form)</td>
+<td>Numeric</td>
+<td>ADR</td>
+</tr>
+<tr class="even">
+<td><code>prior_rating_30d</code></td>
+<td>Mean HLTV rating over those maps</td>
+<td>Numeric</td>
+<td>Unitless</td>
+</tr>
+<tr class="odd">
+<td><code>prior_kast_30d</code></td>
+<td>Mean KAST over those maps</td>
+<td>Numeric</td>
+<td>Percent</td>
+</tr>
+<tr class="even">
+<td><code>prior_kd_30d</code></td>
+<td>Total kills divided by total deaths over those maps</td>
+<td>Numeric</td>
+<td>Ratio</td>
+</tr>
+<tr class="odd">
+<td><code>history_first_date</code></td>
+<td>Date of the earliest map in the window</td>
+<td>Date</td>
+<td>Used only for checks</td>
+</tr>
+<tr class="even">
+<td><code>history_last_date</code></td>
+<td>Date of the most recent map in the window</td>
+<td>Date</td>
+<td>Used to compute <code>days_since_last</code></td>
+</tr>
+<tr class="odd">
+<td><code>days_since_last</code></td>
+<td>Days since the player’s most recent earlier map</td>
+<td>Numeric</td>
+<td>Days (1–30)</td>
+</tr>
+</tbody>
+</table>
+<h1
+id="map-specific-recent-history-same-map-only-prior-30-days">Map-specific
+recent history (same map only, prior 30 days)</h1>
+<table>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Variable</th>
+<th>Description</th>
+<th>Type</th>
+<th>Units / values</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>prior_map_n_30d</code></td>
+<td>Number of the player’s earlier maps <strong>on the same map</strong>
+in the 30-day window</td>
+<td>Integer</td>
+<td>Count (0 or more)</td>
+</tr>
+<tr class="even">
+<td><code>prior_map_adr_raw_30d</code></td>
+<td>Mean ADR on the same map in the window</td>
+<td>Numeric</td>
+<td>ADR; missing (<code>NA</code>) when <code>prior_map_n_30d</code> =
+0</td>
+</tr>
+<tr class="odd">
+<td><code>prior_map_adr_30d</code></td>
+<td>Same as <code>prior_map_adr_raw_30d</code>, but filled with
+<code>prior_adr_30d</code> when there is no same-map history. Used as a
+predictor</td>
+<td>Numeric</td>
+<td>ADR</td>
+</tr>
+<tr class="even">
+<td><code>no_map_history</code></td>
+<td>Indicator for no same-map history</td>
+<td>Binary</td>
+<td>1 = no earlier maps on this map in the window (overall ADR used
+instead); 0 = at least one earlier map on this map</td>
+</tr>
+<tr class="odd">
+<td><code>map_history_first_date</code></td>
+<td>Date of the earliest same-map record in the window</td>
+<td>Date</td>
+<td>Used only for checks; <code>NA</code> when there is no same-map
+history</td>
+</tr>
+<tr class="even">
+<td><code>map_history_last_date</code></td>
+<td>Date of the most recent same-map record in the window</td>
+<td>Date</td>
+<td>Used only for checks; <code>NA</code> when there is no same-map
+history</td>
+</tr>
+</tbody>
+</table>
+<h1 id="missing-values-and-preprocessing">Missing values and
+preprocessing</h1>
+<ul>
+<li>Maps with a missing <code>adr</code> were removed (99 player-map
+rows). The outcome is never imputed.</li>
+<li><code>prior_adr_sd_30d</code>, <code>prior_rating_30d</code>,
+<code>prior_kast_30d</code> and <code>prior_kd_30d</code> can be
+missing, for example when no deaths are recorded. Within each training
+fold, missing values are replaced by that fold’s
+<strong>training</strong> median.</li>
+<li>Before fitting ridge, lasso and random forest, numeric predictors
+are standardized using the training fold’s mean and standard deviation,
+and <code>map</code> is turned into one 0/1 indicator per map.</li>
+</ul>
+</body>
+</html>

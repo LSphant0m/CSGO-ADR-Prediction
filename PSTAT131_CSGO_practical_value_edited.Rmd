@@ -1,0 +1,1067 @@
+---
+title: "Predicting CS:GO Player ADR"
+author: "Leo Sun"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+# AI assistance: OpenAI ChatGPT/Codex generated the initial code chunks
+# in this starter file (setup through session-info). Review and record
+# later changes and assistance before submission.
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = TRUE,
+                     fig.width = 8, fig.height = 5)
+needed <- c("tidyverse", "knitr", "glmnet", "ranger")
+missing_packages <- needed[!vapply(needed, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing_packages)) {
+  stop("Install these packages in the Console first: ",
+       paste(missing_packages, collapse = ", "))
+}
+library(tidyverse)
+theme_set(theme_minimal(base_size = 12))
+set.seed(131)
+
+# AI assistance: conservative cache invalidation. First Knit computes all.
+# Changing source, raw data, R or package versions invalidates all caches.
+# Delete csgo_cache/ to force a clean rerun.
+cache_data_path <- file.path("data", "players.csv")
+if (!file.exists(cache_data_path)) stop("Missing data/players.csv")
+cache_signature <- list(
+  source = unname(tools::md5sum(knitr::current_input(dir = TRUE))),
+  data = unname(tools::md5sum(cache_data_path)),
+  R = R.version.string,
+  packages = vapply(c(needed, "rmarkdown"), function(p)
+    as.character(utils::packageVersion(p)), character(1)))
+knitr::opts_chunk$set(cache = TRUE, cache.path = "csgo_cache/",
+                     cache.extra = cache_signature)
+```
+
+# Abstract {-}
+
+Professional CS:GO players can exhibit considerable variation in performance across maps, raising the question of how much historical data can help predict future performance. This project predicts a player’s next-map average damage per round (ADR) using recent performance and map-specific history from the CS:GO Professional Matches dataset. We compare regression models against a baseline based on each player’s average ADR over the preceding 30 days. Models are developed using chronological validation and evaluated on a held-out future period, with historical features restricted to information available before each match. Predictive accuracy is assessed using root mean squared error (RMSE) and mean absolute error (MAE). The selected model, [model name], achieved a test RMSE of [value], compared with [value] for the baseline, representing [a reduction/an increase] of [X%]. Adding map-specific history [summarize the observed effect]. These findings suggest that [main conclusion supported by the results], while highlighting the limitations of using historical statistics to predict individual performance.
+
+# Introduction
+
+When watching professional CS:GO, I often find matches hard to predict: stronger teams do not always win, and the same player can perform very differently from one match to the next. Pick'Em challenges at the Majors made this especially clear to me, since predictions must be made before a tournament starts and the actual results often turn out differently.
+
+This made me wonder how much of this variation can be explained by historical data. Can a player's recent performance and experience on a map help predict how they will perform on their next map? This project uses a player's average damage per round (ADR) on their next map as the prediction target. It tests whether machine learning models predict ADR more accurately than simply using the player's recent average, and examines both the predictive value and the limits of historical data.
+
+<!-- Original Chinese drafts (not rendered):
+观看 CS:GO 比赛时，我经常感到比赛结果难以预测：强队不一定获胜，选手在不同比赛中的表现也可能存在明显波动。Major 的 Pick’Em 竞猜进一步激发了我的兴趣，因为预测者需要在赛事开始前判断多轮比赛的结果，而实际赛况常常偏离预期。
+
+这让我想知道：这些波动在多大程度上可以通过历史数据解释？选手近期的表现、地图经验以及比赛环境，是否能够帮助我们预测其下一张地图的发挥？本项目以选手下一张地图的平均每回合伤害（ADR）为预测目标，检验机器学习模型能否比简单使用近期平均表现提供更准确的预测，并分析历史数据的预测能力及其局限。
+
+相较于近期平均表现这一基准，近期表现和地图历史能在多大程度上改善对 CS:GO 选手下一张地图 ADR 的预测？
+
+本项目将这一问题具体化为对选手下一张地图平均每回合伤害（ADR）的预测。我希望利用选手的近期表现和地图历史，检验这些信息能否帮助我们判断其下一场发挥。在这里，选手的“个人水平”和“近期状态”需要有所区分：近期 ADR 较高的选手不一定处于更好的状态，因为他的表现可能仍低于自己的长期平均水平。因此，我也关注选手近期表现相对于个人常态的变化，以及这种变化是否能够延续到下一张地图。ADR 只是衡量表现的一个指标，不能直接等同于手感或队伍胜率，但它为研究选手表现的可预测性提供了一个可量化的起点。
+
+为了评估预测的实际价值，我会将模型与“使用选手近期平均 ADR 预测下一张地图”的简单基准进行比较，并确保预测只使用比赛发生之前的信息。如果加入更多特征或使用更复杂的模型后，能够在后续比赛中稳定降低预测误差，就说明历史数据包含额外的预测信息；如果改善有限，这也能够帮助我们认识当前数据与方法的局限。这个项目的目标并不是消除比赛的不确定性，而是量化历史数据能够提供多少预测帮助，并检验我们通常所说的“选手状态好”是否真的对下一场表现具有预测意义。
+-->
+
+## Research question
+
+To what extent can recent performance and map-specific history predict a CS:GO player’s next-map ADR, beyond a recent-average baseline?
+
+A player's overall level and their recent form need to be distinguished. A player with a high recent ADR is not necessarily in good form, because that ADR may still be below their own long-run level. ADR is only one measure of performance and is not the same as a player's "feel" or their team's chance of winning, but it gives a quantifiable starting point for studying how predictable player performance is.
+
+Building on this motivation, we ask whether recent performance and map-specific history can improve next-map ADR predictions beyond a player’s recent average. We also examine whether more complex models provide consistent improvements over simpler methods. These comparisons help distinguish between information captured by a straightforward summary of recent performance and additional predictive value obtained from other features or modeling approaches.
+
+To reflect how predictions would be made in practice, we use a time-based evaluation framework, training models on earlier matches and evaluating them on later matches. Historical features are constructed using only information available before the match being predicted, and observations from the same match are kept together when splitting the data. We compare predictions using root mean squared error (RMSE) and mean absolute error (MAE), with lower values indicating more accurate predictions. We also compare models with and without map-specific history to assess whether this information improves predictive performance.
+
+The practical value of this analysis lies in establishing a data-informed expectation for a player’s next-map performance. Such an expectation could provide context for discussing whether a player performed above or below what their history would suggest. However, predicting ADR is a narrower task than predicting match outcomes: team victory depends on how individual performances interact with teamwork, strategy, and the opposing team. This project therefore serves as a first step toward understanding performance predictability, rather than a direct solution to tournament or Pick’Em predictions.
+
+This project aims to provide a clearer understanding of both the value and the limits of historical performance data. If models consistently outperform the recent-average baseline on future matches, the improvement would demonstrate that additional features contain useful predictive information. If the gains are small, the findings would suggest that the baseline already captures much of the information available through the features and methods considered. Neither outcome would establish that the remaining variation is purely random. Instead, the analysis would quantify how far this approach can take us toward predicting individual performance in a game that often feels unpredictable.
+
+<!-- Source references to consult:
+https://www.kaggle.com/datasets/mateusdmachado/csgo-professional-matches
+https://www.hltv.org/
+-->
+
+This project uses the CS:GO Professional Matches dataset, compiled from HLTV and made available on Kaggle. The analysis focuses on player performance at the map level, with ADR as the prediction target. Each eligible observation represents a player’s performance on a particular map. Historical records are used to construct predictors describing the player’s recent performance and previous performance on the map being played.
+
+To represent recent form, we summarize performance over the preceding 30 days and require at least five prior maps within that window. This requirement provides a minimum amount of history for constructing recent-performance features, although it also limits the analysis to players with sufficient recorded activity. Map-specific features summarize a player’s prior performance on the relevant map. All historical summaries exclude the match being predicted, ensuring that information from that match does not enter its predictors.
+
+The data also have limitations. ADR captures damage output but does not fully represent contributions such as communication, tactical decisions, or support play. Observations are related because players appear repeatedly and multiple players participate in the same match. In addition, findings from historical CS:GO matches may not transfer directly to CS2 or to players with little recorded history. These limitations define the scope within which the prediction results should be interpreted.
+
+## Methods overview
+
+We use a player’s average ADR over the preceding 30 days as the baseline prediction for their next map. This provides a straightforward benchmark: a model should improve on what we could predict simply by assuming that a player will perform near their recent average. We compare this baseline with ordinary least-squares linear regression, regularized regression (ridge and lasso), and random forests. These methods allow us to examine whether different levels of model flexibility improve predictive accuracy.
+
+Model selection follows chronological order. Within the development data, we use walk-forward validation, repeatedly fitting models on earlier observations and evaluating them on a subsequent time period. Preprocessing steps, including imputation and normalization where needed, are estimated using only the training portion of each split. Hyperparameters are selected using validation performance, while a final test period is reserved for evaluating the selected models after all modeling decisions have been made.
+
+We evaluate predictions using RMSE and MAE. RMSE places greater weight on large errors, while MAE describes the average absolute prediction error in ADR units. To make improvements easier to interpret, we also report the percentage reduction in RMSE relative to the recent-average baseline. Finally, we compare otherwise equivalent models with and without map-specific historical features using the same evaluation splits. This comparison assesses whether map history contributes predictive information beyond the other included features.
+
+
+# Data preparation
+
+## Load and inspect the raw data
+
+```{r load-data}
+player_path <- file.path("data", "players.csv")
+if (!file.exists(player_path)) {
+  stop("File not found: data/players.csv. Place this Rmd next to the data folder.")
+}
+players <- readr::read_csv(player_path, show_col_types = FALSE,
+                          guess_max = 100000)
+required <- c("date", "player_id", "match_id", "team", "opponent",
+              "best_of", paste0("map_", 1:3),
+              unlist(lapply(1:3, function(i)
+                paste0("m", i, "_", c("adr", "kills", "deaths", "rating", "kast")))))
+stopifnot(all(required %in% names(players)))
+players <- players |> mutate(date = as.Date(date))
+if (anyNA(players$date)) stop("Missing or invalid dates: inspect before continuing.")
+knitr::kable(tibble(raw_rows = nrow(players), raw_columns = ncol(players),
+                    first_date = min(players$date), last_date = max(players$date)))
+players |> count(player_id, match_id) |> filter(n > 1) |> head(10)
+```
+
+## Reshape to one player per map
+
+```{r reshape-maps}
+map_data <- purrr::map_dfr(1:3, function(i) {
+  players |>
+    transmute(date, player_id, match_id, team, opponent, best_of,
+              map_slot = i,
+              map = .data[[paste0("map_", i)]],
+              adr = .data[[paste0("m", i, "_adr")]],
+              kills = .data[[paste0("m", i, "_kills")]],
+              deaths = .data[[paste0("m", i, "_deaths")]],
+              rating = .data[[paste0("m", i, "_rating")]],
+              kast = .data[[paste0("m", i, "_kast")]])
+}) |>
+  filter(date >= as.Date("2019-01-01"), date < as.Date("2020-01-01")) |>
+  mutate(map = stringr::str_trim(map)) |>
+  filter(!is.na(map), !map %in% c("", "Default", "TBA", "-"))
+
+# Empty map slots are removed; they do not automatically represent missing played maps.
+# These are initial records, not the final modeling sample.
+knitr::kable(tibble(player_map_rows = nrow(map_data),
+                    unique_players = n_distinct(map_data$player_id),
+                    unique_matches = n_distinct(map_data$match_id)))
+```
+
+## Missingness and format checks
+
+```{r missingness}
+missing_table <- map_data |>
+  summarise(across(everything(), ~sum(is.na(.x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "missing_n") |>
+  mutate(missing_percent = 100 * missing_n / nrow(map_data))
+knitr::kable(missing_table, digits = 3)
+knitr::kable(map_data |> count(best_of, name = "player_map_records"))
+
+# Do not impute the response.
+# Primary scope: recorded maps from BO1, BO2, and BO3 only.
+# BO5 has at most three map slots in this source; exclude it from both
+# targets and historical records. Counts and all models are recomputed.
+knitr::kable(map_data |> filter(!is.na(adr)) |> count(best_of))
+observed_maps <- map_data |> filter(!is.na(adr), best_of %in% c(1, 2, 3))
+# Same-map kills, deaths, rating, and KAST are not valid pre-match predictors.
+# Only their strictly earlier historical summaries may be used in modeling.
+```
+
+[Explain your screening decisions and missing-data treatment here.]
+
+# Exploratory data analysis
+
+```{r development-data}
+# Provisional boundaries: Jan-Aug development, Sep-Oct validation,
+# Nov-Dec untouched test. Confirm after constructing historical predictors.
+# Keep all records from a match together in subsequent split/CV code.
+# Restrict outcome exploration to the early development period.
+eda_data <- observed_maps |> filter(date < as.Date("2019-09-01"))
+stopifnot(nrow(eda_data) > 0)
+```
+
+## ADR distribution
+
+```{r adr-distribution}
+ggplot(eda_data, aes(x = adr)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = "#247BA0", color = "white") +
+  labs(title = "ADR distribution: January–August 2019",
+       x = "Average damage per round (ADR)", y = "Player-map records")
+```
+
+[Write your interpretation here.]
+
+## ADR across maps
+
+```{r adr-by-map}
+ggplot(eda_data, aes(x = reorder(map, adr, FUN = median), y = adr)) +
+  geom_boxplot(fill = "#70C1B3", outlier.alpha = 0.12) +
+  coord_flip() +
+  labs(title = "ADR across maps: January–August 2019", x = "Map", y = "ADR")
+```
+
+[Write your interpretation here.]
+
+## Map representation
+
+```{r map-counts}
+eda_data |> count(map) |>
+  ggplot(aes(x = reorder(map, n), y = n)) +
+  geom_col(fill = "#247BA0") + coord_flip() +
+  labs(title = "Map representation: January–August 2019",
+       x = "Map", y = "Player-map records")
+```
+
+[Write your interpretation here.]
+
+## Number of observed maps per player
+
+```{r player-history-counts}
+eda_data |> count(player_id) |>
+  ggplot(aes(x = n)) +
+  geom_histogram(binwidth = 10, boundary = 0, fill = "#70C1B3", color = "white") +
+  labs(title = "Records per player: January–August 2019",
+       x = "Maps with observed ADR per player", y = "Players")
+# This is total coverage in the EDA period, not a rolling 30-day history count.
+```
+
+[Write your interpretation here.]
+
+# Historical predictors
+
+```{r historical-adr}
+# AI assistance: OpenAI ChatGPT/Codex generated historical-adr,
+# history-checks, history-sample, and historical-adr-plot.
+# History currently uses 2019 only; early January is a warm-up period.
+# For target day d, use [d - 30, d), excluding ALL same-day maps.
+# Use player_id across teams so transfers do not reset player history.
+add_adr_history <- function(df) {
+  df <- arrange(df, date, match_id, map_slot)
+  days <- as.integer(df$date)
+  unique_days <- unique(days)
+  history <- purrr::map_dfr(unique_days, function(d) {
+    past <- which(days >= d - 30L & days < d)
+    n <- length(past) # df contains only maps with observed ADR
+    tibble(
+      date = as.Date(d, origin = "1970-01-01"),
+      prior_maps_30d = n,
+      prior_adr_30d = if (n > 0L) mean(df$adr[past]) else NA_real_,
+      history_first_date = if (n > 0L) min(df$date[past]) else as.Date(NA),
+      history_last_date = if (n > 0L) max(df$date[past]) else as.Date(NA)
+    )
+  })
+  left_join(df, history, by = "date", relationship = "many-to-one")
+}
+
+# These checks deliberately exercise the 30-day boundary and same-day exclusion.
+# Jan 31 includes Jan 1 and Jan 30, but not either Jan 31 outcome.
+toy <- tibble(date = as.Date(c("2019-01-01", "2019-01-30",
+                               "2019-01-31", "2019-01-31", "2019-02-01")),
+              match_id = 1:5, map_slot = 1L, adr = c(10, 30, 100, 200, 50))
+toy_result <- add_adr_history(toy)
+stopifnot(
+  toy_result$prior_maps_30d[1] == 0L,
+  all(toy_result$prior_maps_30d[3:4] == 2L),
+  all(toy_result$prior_adr_30d[3:4] == 20),
+  toy_result$prior_maps_30d[5] == 3L,
+  isTRUE(all.equal(toy_result$prior_adr_30d[5], 110))
+)
+
+history_data <- observed_maps |>
+  group_by(player_id) |>
+  group_modify(~add_adr_history(.x)) |>
+  ungroup()
+```
+
+```{r history-checks}
+with_history <- history_data |> filter(prior_maps_30d > 0)
+stopifnot(
+  nrow(history_data) == nrow(observed_maps),
+  all(with_history$history_last_date < with_history$date),
+  all(with_history$history_first_date >= with_history$date - 30),
+  all(is.finite(with_history$prior_adr_30d))
+)
+# Verify the efficient per-day calculation against a direct lookup
+# for 20 reproducibly sampled target rows.
+set.seed(131)
+check_rows <- sample.int(nrow(history_data), min(20L, nrow(history_data)))
+for (j in check_rows) {
+  target <- history_data[j, ]
+  prior <- observed_maps |>
+    filter(player_id == target$player_id,
+           date >= target$date - 30, date < target$date)
+  stopifnot(nrow(prior) == target$prior_maps_30d)
+  if (nrow(prior) > 0) {
+    stopifnot(isTRUE(all.equal(mean(prior$adr), target$prior_adr_30d)))
+  }
+}
+```
+
+```{r history-sample}
+# This is the history-eligible sample within the BO1/BO2/BO3 scope.
+model_data <- history_data |>
+  filter(prior_maps_30d >= 5L) |>
+  mutate(period = case_when(
+    date < as.Date("2019-11-01") ~ "Development: Jan-Oct",
+    TRUE ~ "Test: Nov-Dec"
+  ))
+stopifnot(nrow(model_data) > 0)
+# Confirm that the provisional date boundaries never divide one match.
+match_periods <- model_data |> distinct(match_id, period) |> count(match_id)
+stopifnot(all(match_periods$n == 1L))
+knitr::kable(tibble(
+  stage = c("Observed ADR", "At least 5 earlier maps in 30 days",
+            "Excluded: insufficient recent history"),
+  records = c(nrow(observed_maps), nrow(model_data),
+              nrow(observed_maps) - nrow(model_data))
+))
+knitr::kable(model_data |>
+  group_by(period) |>
+  summarise(records = n(), players = n_distinct(player_id),
+            matches = n_distinct(match_id), .groups = "drop"))
+knitr::kable(model_data |> count(best_of, name = "retained_records"))
+# Do not inspect test ADR or compute test performance during development.
+```
+
+## Recent ADR and target-map ADR
+
+```{r historical-adr-plot}
+history_eda <- model_data |> filter(date < as.Date("2019-09-01"))
+stopifnot(nrow(history_eda) > 0)
+ggplot(history_eda, aes(x = prior_adr_30d, y = adr)) +
+  geom_bin_2d(bins = 45) +
+  scale_fill_viridis_c(trans = "log10") +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  labs(title = "Recent ADR and target-map ADR: January–August 2019",
+       subtitle = "Dashed line: prediction equals observed ADR",
+       x = "Mean ADR on earlier maps in the past 30 days",
+       y = "Target-map ADR", fill = "Records")
+```
+
+[Write your interpretation and explain the history window, same-day exclusion,
+minimum history requirement, and January warm-up here. Other predictors are still pending; map-specific histories are constructed below.]
+
+## Map-specific history
+
+```{r map-history}
+# AI assistance: OpenAI ChatGPT/Codex generated map-history,
+# map-history-checks, and map-history-coverage.
+# Reuse the tested window function within player AND map groups.
+# All history remains strictly earlier than the target date.
+map_history <- observed_maps |>
+  group_by(player_id, map) |>
+  group_modify(~add_adr_history(.x)) |>
+  ungroup() |>
+  select(player_id, match_id, map_slot,
+         prior_map_n_30d = prior_maps_30d,
+         prior_map_adr_raw_30d = prior_adr_30d,
+         map_history_first_date = history_first_date,
+         map_history_last_date = history_last_date)
+
+map_model_data <- model_data |>
+  left_join(map_history, by = c("player_id", "match_id", "map_slot"),
+            relationship = "one-to-one") |>
+  mutate(
+    no_map_history = as.integer(prior_map_n_30d == 0L),
+    prior_map_adr_30d = coalesce(prior_map_adr_raw_30d, prior_adr_30d)
+  )
+# No extra rows are dropped for sparse map history: all ablation models
+# can be evaluated on exactly the same target records.
+```
+
+```{r map-history-checks}
+stopifnot(
+  nrow(map_model_data) == nrow(model_data),
+  !anyNA(map_model_data$prior_map_n_30d),
+  all(map_model_data$prior_map_n_30d <= map_model_data$prior_maps_30d),
+  all(is.finite(map_model_data$prior_map_adr_30d))
+)
+has_map_history <- map_model_data |> filter(prior_map_n_30d > 0L)
+stopifnot(
+  all(has_map_history$map_history_last_date < has_map_history$date),
+  all(has_map_history$map_history_first_date >= has_map_history$date - 30)
+)
+# Direct lookups check player, target map, calendar window, and fallback.
+set.seed(132)
+map_check_rows <- sample.int(nrow(map_model_data), min(30L, nrow(map_model_data)))
+for (j in map_check_rows) {
+  target <- map_model_data[j, ]
+  prior <- observed_maps |>
+    filter(player_id == target$player_id, map == target$map,
+           date >= target$date - 30, date < target$date)
+  stopifnot(nrow(prior) == target$prior_map_n_30d)
+  expected <- if (nrow(prior) > 0L) mean(prior$adr) else target$prior_adr_30d
+  stopifnot(isTRUE(all.equal(expected, target$prior_map_adr_30d)))
+}
+# A controlled example verifies that another map is not included.
+toy_maps <- toy |> mutate(player_id = 1L, map = c("A", "B", "A", "B", "A"))
+toy_map_result <- toy_maps |>
+  group_by(player_id, map) |> group_modify(~add_adr_history(.x)) |> ungroup()
+stopifnot(
+  toy_map_result$prior_adr_30d[toy_map_result$match_id == 3L] == 10,
+  toy_map_result$prior_adr_30d[toy_map_result$match_id == 4L] == 30,
+  toy_map_result$prior_adr_30d[toy_map_result$match_id == 5L] == 100
+)
+```
+
+```{r map-history-coverage}
+# Summarize development data only. Test outcomes remain unexamined.
+map_history_eda <- map_model_data |> filter(date < as.Date("2019-09-01"))
+coverage <- map_history_eda |>
+  mutate(history_group = case_when(
+    prior_map_n_30d == 0L ~ "0: overall ADR fallback",
+    prior_map_n_30d <= 2L ~ "1-2 earlier maps",
+    prior_map_n_30d <= 4L ~ "3-4 earlier maps",
+    TRUE ~ "5+ earlier maps"
+  )) |>
+  count(history_group, name = "records") |>
+  mutate(percent = 100 * records / sum(records))
+knitr::kable(coverage, digits = 2)
+
+ggplot(map_history_eda,
+       aes(x = prior_adr_30d, y = prior_map_adr_raw_30d)) +
+  geom_bin_2d(bins = 40, na.rm = TRUE) +
+  scale_fill_viridis_c(trans = "log10") +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  labs(title = "Overall and map-specific recent ADR",
+       subtitle = "January–August; only records with earlier target-map experience",
+       x = "Overall mean ADR in the prior 30 days",
+       y = "Target-map mean ADR in the prior 30 days", fill = "Records")
+# This compares two historical features; it does NOT establish whether
+# map history improves future predictions. That requires held-out ablation.
+```
+
+[Explain the map-history definition, fallback, and coverage in your own words.]
+
+## Additional historical features
+
+```{r additional-history}
+# AI assistance: OpenAI ChatGPT/Codex generated additional-history and
+# the extended-model chunks. The report narrative remains student-written.
+# Feature histories contain only observed-ADR maps in the chosen scope.
+safe_mean <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x)) mean(x) else NA_real_
+}
+extra_history <- observed_maps |> group_by(player_id) |>
+  group_modify(function(.x, .y) {
+    days <- as.integer(.x$date)
+    purrr::map_dfr(unique(days), function(d) {
+      past <- .x[days >= d - 30L & days < d, ]
+      paired <- is.finite(past$kills) & is.finite(past$deaths)
+      total_deaths <- sum(past$deaths[paired])
+      tibble(date = as.Date(d, origin = "1970-01-01"),
+             prior_adr_sd_30d = if (nrow(past) >= 2L) sd(past$adr) else NA_real_,
+             prior_rating_30d = safe_mean(past$rating),
+             prior_kast_30d = safe_mean(past$kast),
+             prior_kd_30d = if (any(paired) && total_deaths > 0)
+               sum(past$kills[paired]) / total_deaths else NA_real_)
+    })
+  }) |> ungroup()
+map_model_data <- map_model_data |>
+  left_join(extra_history, by = c("player_id", "date"), relationship = "many-to-one")
+stopifnot(nrow(map_model_data) == nrow(model_data))
+# Direct checks against raw histories for a reproducible sample.
+set.seed(134)
+for (j in sample.int(nrow(map_model_data), min(20L, nrow(map_model_data)))) {
+  target <- map_model_data[j, ]
+  past <- observed_maps |> filter(player_id == target$player_id,
+      date >= target$date - 30, date < target$date)
+  paired <- is.finite(past$kills) & is.finite(past$deaths)
+  den <- sum(past$deaths[paired])
+  expected_kd <- if (any(paired) && den > 0) sum(past$kills[paired]) / den else NA_real_
+  stopifnot(isTRUE(all.equal(target$prior_adr_sd_30d, sd(past$adr))),
+            isTRUE(all.equal(target$prior_rating_30d, safe_mean(past$rating))),
+            isTRUE(all.equal(target$prior_kast_30d, safe_mean(past$kast))),
+            isTRUE(all.equal(target$prior_kd_30d, expected_kd)))
+}
+```
+
+# Data splitting and cross-validation
+
+[Explain expanding-window validation and distinguish validation from final testing.]
+
+```{r walk-forward-splits}
+# AI assistance: OpenAI ChatGPT/Codex generated the walk-forward and
+# initial model-comparison chunks below. These are preliminary models.
+# Expanding training window: Jan-Mar -> Apr; Jan-Apr -> May; ...;
+# Jan-Sep -> Oct. November and December are never scored here.
+# This supersedes the earlier provisional single validation split.
+# Models are fitted once at each month start. Historical features update
+# daily using results available before that day's matches, including
+# earlier days within the validation month (sequential prediction).
+# This is NOT a forecast of the whole month made at its start.
+development <- map_model_data |>
+  filter(date < as.Date("2019-11-01")) |>
+  mutate(days_since_last = as.numeric(date - history_last_date)) |>
+  arrange(date, match_id, player_id, map_slot)
+
+# Require every match to have one date before assigning monthly folds.
+match_dates <- development |> distinct(match_id, date) |> count(match_id)
+stopifnot(all(match_dates$n == 1L))
+fold_starts <- seq(as.Date("2019-04-01"), as.Date("2019-10-01"), by = "month")
+fold_ends <- seq(as.Date("2019-05-01"), as.Date("2019-11-01"), by = "month")
+fold_info <- purrr::map_dfr(seq_along(fold_starts), function(i) {
+  tr <- development |> filter(date < fold_starts[i])
+  va <- development |> filter(date >= fold_starts[i], date < fold_ends[i])
+  stopifnot(nrow(tr) > 0, nrow(va) > 0,
+            max(tr$date) < min(va$date),
+            length(intersect(tr$match_id, va$match_id)) == 0L)
+  tibble(month = format(fold_starts[i], "%Y-%m"),
+         train_start = min(tr$date), train_end = max(tr$date),
+         validation_start = fold_starts[i], validation_end = fold_ends[i] - 1,
+         train_n = nrow(tr), validation_n = nrow(va))
+})
+knitr::kable(fold_info)
+# All models below use the same BO1/BO2/BO3 scope.
+```
+
+# Model fitting
+
+[Describe the baseline and initial ordinary least-squares models. More
+predictors, regularized models, and tuning are still pending.]
+
+```{r initial-walk-forward-models}
+# A: overall recent ADR, activity, and days since last observed map.
+# B: A plus map name. C: B plus the map-history feature package.
+# C vs B tests the package (ADR + count + no-history flag), not ADR alone.
+model_formulas <- list(
+  A = adr ~ prior_adr_30d + prior_maps_30d + days_since_last,
+  B = adr ~ prior_adr_30d + prior_maps_30d + days_since_last + map_model,
+  C = adr ~ prior_adr_30d + prior_maps_30d + days_since_last + map_model +
+    prior_map_adr_30d + prior_map_n_30d + no_map_history
+)
+
+fold_results <- purrr::map(seq_along(fold_starts), function(i) {
+  tr <- development |> filter(date < fold_starts[i])
+  va <- development |> filter(date >= fold_starts[i], date < fold_ends[i])
+  # For unseen maps, average predictions across training-known maps,
+  # weighted by training map frequencies. Do not label an unknown map Mirage.
+  map_counts <- tr |> count(map, sort = TRUE)
+  known_maps <- map_counts$map
+  map_weights <- map_counts$n / sum(map_counts$n)
+  unseen <- !va$map %in% known_maps
+  tr$map_model <- factor(tr$map, levels = known_maps)
+  va$map_model <- factor(va$map, levels = known_maps)
+  stopifnot(length(known_maps) > 1L)
+  output <- va |> select(date, player_id, match_id, map_slot, adr,
+                         prior_map_n_30d, prior_maps_30d, best_of)
+  predictions <- list(Baseline = va$prior_adr_30d)
+  for (name in names(model_formulas)) {
+    fit <- lm(model_formulas[[name]], data = tr, na.action = na.fail)
+    # Stop rather than silently accept aliased coefficients.
+    if (anyNA(coef(fit))) stop("Rank-deficient model in ", fold_info$month[i], ": ", name)
+    values <- as.numeric(predict(fit, newdata = va))
+    if (name != "A" && any(unseen)) {
+      weighted <- numeric(sum(unseen))
+      for (k in seq_along(known_maps)) {
+        temporary <- va[unseen, ]
+        temporary$map_model <- factor(rep(known_maps[k], nrow(temporary)), levels = known_maps)
+        weighted <- weighted + map_weights[k] * as.numeric(predict(fit, newdata = temporary))
+      }
+      values[unseen] <- weighted
+    }
+    predictions[[name]] <- values
+  }
+  pred <- purrr::imap_dfr(predictions, function(values, name) {
+    stopifnot(length(values) == nrow(va), all(is.finite(values)))
+    output |> mutate(model = name, prediction = values,
+                     month = fold_info$month[i])
+  })
+  list(predictions = pred,
+       audit = tibble(month = fold_info$month[i], unseen_map_records = sum(unseen),
+                      unknown_map_method = "Training-frequency marginal prediction"))
+})
+validation_predictions <- bind_rows(lapply(fold_results, `[[`, "predictions"))
+knitr::kable(bind_rows(lapply(fold_results, `[[`, "audit")))
+# Check that every target row has predictions from all four models.
+comparison_counts <- validation_predictions |>
+  count(date, player_id, match_id, map_slot)
+stopifnot(all(comparison_counts$n == 4L))
+```
+
+## Validation performance
+
+```{r validation-metrics}
+monthly_metrics <- validation_predictions |>
+  group_by(month, model) |>
+  summarise(n = n(), RMSE = sqrt(mean((adr - prediction)^2)),
+            MAE = mean(abs(adr - prediction)), .groups = "drop")
+knitr::kable(monthly_metrics, digits = 3)
+# Pooled errors weight each record equally; monthly means weight months equally.
+pooled_metrics <- validation_predictions |>
+  group_by(model) |>
+  summarise(n = n(), RMSE = sqrt(mean((adr - prediction)^2)),
+            MAE = mean(abs(adr - prediction)), .groups = "drop")
+base_rmse <- pooled_metrics$RMSE[pooled_metrics$model == "Baseline"]
+base_mae <- pooled_metrics$MAE[pooled_metrics$model == "Baseline"]
+pooled_metrics <- pooled_metrics |>
+  mutate(RMSE_improvement_percent = 100 * (base_rmse - RMSE) / base_rmse,
+         MAE_improvement_percent = 100 * (base_mae - MAE) / base_mae)
+knitr::kable(pooled_metrics, digits = 3)
+knitr::kable(monthly_metrics |> group_by(model) |>
+  summarise(mean_monthly_RMSE = mean(RMSE), mean_monthly_MAE = mean(MAE),
+            .groups = "drop"), digits = 3)
+
+map_ablation <- monthly_metrics |> filter(model %in% c("B", "C")) |>
+  select(month, model, RMSE, MAE) |>
+  pivot_wider(names_from = model, values_from = c(RMSE, MAE)) |>
+  mutate(RMSE_improvement_percent = 100 * (RMSE_B - RMSE_C) / RMSE_B,
+         MAE_improvement_percent = 100 * (MAE_B - MAE_C) / MAE_B)
+knitr::kable(map_ablation, digits = 3)
+# Positive improvement means C has lower error; negative means C is worse.
+ggplot(monthly_metrics, aes(x = month, y = RMSE, color = model, group = model)) +
+  geom_line() + geom_point() +
+  labs(title = "Monthly forward-validation RMSE", x = "Validation month",
+       y = "RMSE (ADR units)", color = "Model")
+# These are development results, not a final test result or an unbiased
+# estimate for a model selected using the same validation results.
+```
+
+[Interpret validation results and month-to-month consistency in your own words.]
+
+## Extended models and tuning
+
+[Explain ridge, lasso, and random forest; document the feature sets and
+hyperparameter grids below. These are validation experiments, not test results.]
+
+```{r extended-preprocessing}
+# Compare E (overall history + map name) with F (E + map-history package).
+# Neither player ID nor current-map performance is used as a predictor.
+common_features <- c("prior_adr_30d", "prior_maps_30d", "days_since_last",
+                     "prior_adr_sd_30d", "prior_rating_30d", "prior_kast_30d",
+                     "prior_kd_30d")
+map_features <- c("prior_map_adr_30d", "prior_map_n_30d", "no_map_history")
+
+prepare_fold <- function(tr, va, numeric_features) {
+  train_x <- as.data.frame(tr[, numeric_features])
+  valid_x <- as.data.frame(va[, numeric_features])
+  # Fit replacements only on this fold's training rows.
+  for (v in numeric_features) {
+    train_x[[v]][!is.finite(train_x[[v]])] <- NA_real_
+    valid_x[[v]][!is.finite(valid_x[[v]])] <- NA_real_
+    replacement <- median(train_x[[v]], na.rm = TRUE)
+    if (!is.finite(replacement)) stop("Entire training feature missing: ", v)
+    train_x[[v]][is.na(train_x[[v]])] <- replacement
+    valid_x[[v]][is.na(valid_x[[v]])] <- replacement
+  }
+  maps <- sort(unique(tr$map))
+  # Full indicator columns suit regularized regression and random forest.
+  # A new map has all indicators zero, an explicit unknown encoding.
+  for (k in seq_along(maps)) {
+    v <- paste0("map_indicator_", k)
+    train_x[[v]] <- as.numeric(tr$map == maps[k])
+    valid_x[[v]] <- as.numeric(va$map == maps[k])
+  }
+  variable <- vapply(train_x, function(x) length(unique(x)) > 1L, logical(1))
+  train_x <- train_x[, variable, drop = FALSE]
+  valid_x <- valid_x[, variable, drop = FALSE]
+  # Standardize from training only; glmnet standardization is then disabled.
+  centers <- vapply(train_x, mean, numeric(1))
+  spreads <- vapply(train_x, sd, numeric(1))
+  train_x <- scale(as.matrix(train_x), center = centers, scale = spreads)
+  valid_x <- scale(as.matrix(valid_x), center = centers, scale = spreads)
+  stopifnot(all(is.finite(train_x)), all(is.finite(valid_x)))
+  list(train = train_x, valid = valid_x)
+}
+
+lambda_grid <- c(10, 1, 0.1, 0.01)
+rf_nodes <- c(20L, 80L)
+rf_trees <- 200L
+rf_mtry <- 4L
+# Use the same mtry=4 in both feature sets and every month; tune node size.
+# The original grids are retained. mtry was corrected to 4 for both
+# feature sets after detecting unequal mtry in the initial comparison.
+knitr::kable(tibble(model = c("Ridge", "Lasso", "Random forest"),
+  grid = c("alpha=0; lambda=10,1,0.1,0.01", "alpha=1; lambda=10,1,0.1,0.01",
+           "200 trees; min.node.size=20,80; mtry=4")))
+```
+
+```{r extended-forward-tuning}
+score_prediction <- function(y, pred, month, features, model, setting) {
+  stopifnot(length(y) == length(pred), all(is.finite(pred)))
+  tibble(month = month, features = features, model = model, setting = setting,
+         n = length(y), SSE = sum((y - pred)^2), SAE = sum(abs(y - pred)))
+}
+extended_scores <- list()
+rf_settings <- list()
+for (i in seq_along(fold_starts)) {
+  tr <- development |> filter(date < fold_starts[i])
+  va <- development |> filter(date >= fold_starts[i], date < fold_ends[i])
+  for (feature_set in c("E", "F")) {
+    variables <- if (feature_set == "E") common_features else c(common_features, map_features)
+    x <- prepare_fold(tr, va, variables)
+    for (alpha in c(0, 1)) {
+      model_name <- if (alpha == 0) "Ridge" else "Lasso"
+      fit <- glmnet::glmnet(x$train, tr$adr, alpha = alpha, lambda = lambda_grid,
+                            standardize = FALSE, family = "gaussian")
+      pred <- predict(fit, newx = x$valid, s = lambda_grid)
+      for (k in seq_along(lambda_grid)) {
+        extended_scores[[length(extended_scores) + 1L]] <- score_prediction(
+          va$adr, pred[, k], fold_info$month[i], feature_set, model_name,
+          paste0("lambda=", lambda_grid[k]))
+      }
+    }
+    mtry_value <- rf_mtry
+    stopifnot(mtry_value <= ncol(x$train))
+    for (node in rf_nodes) {
+      fit <- ranger::ranger(x = as.data.frame(x$train), y = tr$adr,
+          num.trees = rf_trees, mtry = mtry_value, min.node.size = node,
+          seed = 131 + i, num.threads = 2, importance = "none")
+      pred <- predict(fit, data = as.data.frame(x$valid))$predictions
+      extended_scores[[length(extended_scores) + 1L]] <- score_prediction(
+        va$adr, pred, fold_info$month[i], feature_set, "Random forest",
+        paste0("min.node.size=", node))
+    }
+    rf_settings[[length(rf_settings) + 1L]] <- tibble(
+        month = fold_info$month[i], features = feature_set,
+        encoded_predictors = ncol(x$train), mtry = mtry_value)
+  }
+}
+extended_scores <- bind_rows(extended_scores) |>
+  mutate(RMSE = sqrt(SSE / n), MAE = SAE / n)
+knitr::kable(bind_rows(rf_settings))
+```
+
+```{r extended-model-results}
+tuning_summary <- extended_scores |>
+  group_by(features, model, setting) |>
+  summarise(n = sum(n), RMSE = sqrt(sum(SSE) / sum(n)),
+            MAE = sum(SAE) / sum(n), .groups = "drop")
+knitr::kable(tuning_summary |> arrange(RMSE), digits = 4)
+# Choose by pooled validation RMSE, not by test outcomes.
+best_settings <- tuning_summary |> group_by(features, model) |>
+  arrange(RMSE, setting) |> slice_head(n = 1) |> ungroup() |>
+  mutate(RMSE_improvement_percent = 100 * (base_rmse - RMSE) / base_rmse)
+knitr::kable(best_settings, digits = 4)
+# Matched settings isolate the feature package at a fixed hyperparameter.
+matched_ablation <- tuning_summary |>
+  select(features, model, setting, RMSE, MAE) |>
+  pivot_wider(names_from = features, values_from = c(RMSE, MAE)) |>
+  mutate(RMSE_improvement_percent = 100 * (RMSE_E - RMSE_F) / RMSE_E)
+knitr::kable(matched_ablation, digits = 4)
+selected_months <- extended_scores |>
+  semi_join(best_settings, by = c("features", "model", "setting"))
+ggplot(selected_months, aes(month, RMSE, color = features, group = features)) +
+  geom_line() + geom_point() + facet_wrap(~model) +
+  labs(title = "Selected settings: monthly validation RMSE",
+       x = "Validation month", y = "RMSE", color = "Feature set")
+# Selection reuses these validation months: do not present these scores
+# as final generalization estimates. Nov-Dec remains reserved.
+```
+
+## Monthly matched ablation checks
+
+```{r monthly-matched-ablation}
+# AI assistance: OpenAI ChatGPT/Codex added the shared-mtry correction
+# and monthly-matched-ablation chunk. No test outcomes are used.
+rf_audit <- bind_rows(rf_settings)
+stopifnot(all(rf_audit$mtry == rf_mtry))
+# Both feature sets must score exactly the same number of records in each fold.
+score_counts <- extended_scores |> distinct(month, features, n) |>
+  group_by(month) |> summarise(feature_sets = n_distinct(features),
+                               distinct_n = n_distinct(n), .groups = "drop")
+stopifnot(all(score_counts$feature_sets == 2L), all(score_counts$distinct_n == 1L))
+
+monthly_ablation <- extended_scores |>
+  select(month, features, model, setting, RMSE, MAE) |>
+  pivot_wider(names_from = features, values_from = c(RMSE, MAE)) |>
+  mutate(RMSE_improvement_percent = 100 * (RMSE_E - RMSE_F) / RMSE_E,
+         MAE_improvement_percent = 100 * (MAE_E - MAE_F) / MAE_E)
+
+# For a compact display, use the F-selected setting within each model family,
+# and compare E and F at that SAME setting (not separately tuned settings).
+comparison_settings <- best_settings |> filter(features == "F") |>
+  select(model, setting)
+monthly_selected_ablation <- monthly_ablation |>
+  semi_join(comparison_settings, by = c("model", "setting"))
+knitr::kable(monthly_selected_ablation, digits = 4)
+
+ablation_consistency <- monthly_selected_ablation |> group_by(model, setting) |>
+  summarise(months = n(),
+            RMSE_better_months = sum(RMSE_F < RMSE_E),
+            RMSE_worse_months = sum(RMSE_F > RMSE_E),
+            MAE_better_months = sum(MAE_F < MAE_E),
+            mean_monthly_RMSE_improvement_percent = mean(RMSE_improvement_percent),
+            .groups = "drop")
+knitr::kable(ablation_consistency, digits = 4)
+
+ggplot(monthly_selected_ablation,
+       aes(x = month, y = RMSE_improvement_percent, group = 1)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_line(color = "#247BA0") + geom_point(color = "#247BA0") +
+  facet_wrap(~model) +
+  labs(title = "Incremental value of map history by validation month",
+       subtitle = "Positive values favor map-history features; matched settings",
+       x = "Validation month", y = "RMSE improvement (%)")
+# Counts of improving months are descriptive, not a significance test.
+# Shared mtry fixes the earlier parameter mismatch; RF Monte Carlo variation
+# still exists, and equal seed does not guarantee identical trees.
+```
+
+# Model selection and test performance
+
+[Explain the locked model choice, test protocol, results, and diagnostics in your own words.]
+
+```{r locked-test-evaluation}
+# AI assistance: ChatGPT/Codex generated final evaluation and diagnostic code.
+# Locked from validation: F Lasso, alpha=1, lambda=.01.
+# E at the same lambda is a prespecified ablation, not another selection round.
+# Fit Jan-Oct once; freeze preprocessing and coefficients throughout Nov-Dec.
+# This frozen two-month horizon is longer than each monthly validation fold.
+# Histories update daily using strictly earlier dates, including earlier test
+# days. This is sequential next-map prediction, not a Nov 1 forecast of all
+# Nov-Dec outcomes. Do not retune based on these test results.
+locked_lambda <- 0.01
+final_train <- development
+final_test <- map_model_data |>
+  filter(date >= as.Date("2019-11-01"), date < as.Date("2020-01-01")) |>
+  mutate(days_since_last = as.numeric(date - history_last_date)) |>
+  arrange(date, match_id, player_id, map_slot)
+stopifnot(nrow(final_test) > 0L,
+          max(final_train$date) < min(final_test$date),
+          length(intersect(final_train$match_id, final_test$match_id)) == 0L,
+          all(final_test$history_last_date < final_test$date))
+match_date_check <- bind_rows(final_train, final_test) |>
+  distinct(match_id, date) |> count(match_id)
+stopifnot(all(match_date_check$n == 1L))
+knitr::kable(tibble(
+  sample = c("Final training", "Held-out test"),
+  start = c(min(final_train$date), min(final_test$date)),
+  end = c(max(final_train$date), max(final_test$date)),
+  n = c(nrow(final_train), nrow(final_test))))
+test_base <- final_test |>
+  select(date, player_id, match_id, map_slot, map, adr,
+         prior_maps_30d, prior_map_n_30d, best_of)
+test_predictions <- test_base |>
+  mutate(model = "Baseline", prediction = final_test$prior_adr_30d)
+final_fits <- list()
+for (feature_set in c("E", "F")) {
+  variables <- if (feature_set == "E") common_features else c(common_features, map_features)
+  x <- prepare_fold(final_train, final_test, variables)
+  # Use the validation lambda path, scoring only the locked lambda.
+  fit <- glmnet::glmnet(x$train, final_train$adr, alpha = 1,
+      lambda = lambda_grid, standardize = FALSE, family = "gaussian")
+  pred <- as.numeric(predict(fit, newx = x$valid, s = locked_lambda))
+  stopifnot(length(pred) == nrow(final_test), all(is.finite(pred)))
+  final_fits[[feature_set]] <- fit
+  test_predictions <- bind_rows(test_predictions, test_base |>
+    mutate(model = paste0("Lasso_", feature_set), prediction = pred))
+}
+test_counts <- test_predictions |> count(date, player_id, match_id, map_slot)
+stopifnot(nrow(test_counts) == nrow(final_test), all(test_counts$n == 3L))
+test_predictions <- test_predictions |>
+  mutate(residual = adr - prediction, month = format(date, "%Y-%m"))
+test_metrics <- test_predictions |> group_by(model) |>
+  summarise(n = n(), RMSE = sqrt(mean(residual^2)),
+            MAE = mean(abs(residual)), .groups = "drop")
+test_base_rmse <- test_metrics$RMSE[test_metrics$model == "Baseline"]
+test_base_mae <- test_metrics$MAE[test_metrics$model == "Baseline"]
+test_metrics <- test_metrics |>
+  mutate(RMSE_improvement_percent = 100 * (test_base_rmse - RMSE) / test_base_rmse,
+         MAE_improvement_percent = 100 * (test_base_mae - MAE) / test_base_mae)
+knitr::kable(test_metrics, digits = 4)
+test_ablation <- test_metrics |> filter(model != "Baseline") |>
+  select(model, RMSE, MAE) |>
+  pivot_wider(names_from = model, values_from = c(RMSE, MAE)) |>
+  mutate(RMSE_improvement_percent =
+           100 * (RMSE_Lasso_E - RMSE_Lasso_F) / RMSE_Lasso_E,
+         MAE_improvement_percent =
+           100 * (MAE_Lasso_E - MAE_Lasso_F) / MAE_Lasso_E)
+knitr::kable(test_ablation, digits = 4)
+test_monthly <- test_predictions |> group_by(month, model) |>
+  summarise(n = n(), RMSE = sqrt(mean(residual^2)),
+            MAE = mean(abs(residual)), .groups = "drop")
+knitr::kable(test_monthly, digits = 4)
+```
+
+## Locked model coefficients
+
+[Interpret which features carry the most weight in your own words.]
+
+```{r locked-coefficients}
+# Descriptive only: coefficients of the already locked Lasso F fit
+# (lambda = 0.01, Jan-Oct training data). Nothing is refitted or retuned.
+# Predictors were standardized on the training data, so each coefficient is
+# the change in predicted ADR for a one-standard-deviation increase.
+coef_matrix <- as.matrix(coef(final_fits[["F"]], s = locked_lambda))
+train_maps <- sort(unique(final_train$map))
+locked_coefs <- tibble(term = rownames(coef_matrix),
+                       coefficient = as.numeric(coef_matrix[, 1])) |>
+  filter(term != "(Intercept)") |>
+  mutate(term = if_else(startsWith(term, "map_indicator_"),
+           paste0("map: ", train_maps[as.integer(sub("map_indicator_", "", term))]),
+           term)) |>
+  arrange(desc(abs(coefficient)))
+knitr::kable(locked_coefs, digits = 3)
+locked_coefs |> filter(coefficient != 0) |>
+  ggplot(aes(x = reorder(term, abs(coefficient)), y = coefficient)) +
+  geom_col(fill = "#247BA0") + coord_flip() +
+  labs(title = "Locked Lasso F: standardized coefficients",
+       subtitle = "ADR change per one-SD increase in each predictor",
+       x = NULL, y = "Coefficient (ADR units)")
+```
+
+## Test prediction diagnostics
+
+[Interpret prediction errors and subgroup comparisons in your own words.]
+
+```{r test-diagnostics}
+ggplot(test_predictions |> filter(model == "Lasso_F"),
+       aes(x = prediction, y = adr)) +
+  geom_bin_2d(bins = 40) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  coord_equal() +
+  labs(title = "Locked Lasso F: observed versus predicted test ADR",
+       x = "Predicted ADR", y = "Observed ADR", fill = "Records")
+ggplot(test_predictions |> filter(model == "Lasso_F"),
+       aes(x = prediction, y = residual)) +
+  geom_bin_2d(bins = 40) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  labs(title = "Locked Lasso F: test residuals",
+       x = "Predicted ADR", y = "Observed minus predicted ADR", fill = "Records")
+# Fixed groups; descriptive comparisons, not causal effects.
+# Players with fewer than five recent maps are excluded from this project.
+test_subgroups <- test_predictions |>
+  mutate(history_group = factor(case_when(
+    prior_maps_30d < 10 ~ "5-9", prior_maps_30d < 20 ~ "10-19",
+    TRUE ~ "20+"), levels = c("5-9", "10-19", "20+"))) |>
+  group_by(history_group, model) |>
+  summarise(n = n(), RMSE = sqrt(mean(residual^2)),
+            MAE = mean(abs(residual)), .groups = "drop")
+knitr::kable(test_subgroups, digits = 4)
+```
+
+```{r export-evaluation, cache=FALSE}
+# Always export, even when preceding calculations are restored from cache.
+dir.create("outputs", showWarnings = FALSE)
+readr::write_csv(test_metrics, "outputs/test_metrics.csv")
+readr::write_csv(test_ablation, "outputs/test_map_ablation.csv")
+readr::write_csv(test_predictions, "outputs/test_predictions.csv")
+readr::write_csv(test_monthly, "outputs/test_monthly_metrics.csv")
+readr::write_csv(test_subgroups, "outputs/test_history_subgroups.csv")
+readr::write_csv(tuning_summary, "outputs/validation_tuning.csv")
+```
+
+
+## Practical prediction accuracy
+
+[Use the tables and plots below to discuss whether the error is small enough for a specific use. Distinguish relative improvement from absolute accuracy.]
+
+```{r practical-accuracy}
+# AI assistance: ChatGPT/Codex added descriptive test diagnostics.
+# Added after primary test results were inspected; not a new tuning criterion.
+# No model, feature, or parameter is changed.
+# Outcome summaries use each target once, not three stacked model copies.
+stopifnot(all(is.finite(final_test$adr)), sd(final_test$adr) > 0)
+test_outcome_summary <- final_test |>
+  summarise(n = n(), mean_ADR = mean(adr), variance_ADR = var(adr),
+            SD_ADR = sd(adr), minimum = min(adr),
+            Q25 = as.numeric(quantile(adr, .25)),
+            median_ADR = median(adr),
+            Q75 = as.numeric(quantile(adr, .75)), maximum = max(adr))
+knitr::kable(test_outcome_summary, digits = 3)
+outcome_sd <- sd(final_test$adr)
+outcome_sst <- sum((final_test$adr - mean(final_test$adr))^2)
+# SD is the SAMPLE SD (n-1 denominator); RMSE uses n.
+# R2 is 1-SSE/SST, NOT squared correlation.
+# Test-mean reference is retrospective, not a deployable forecast.
+# Overall SD mixes between-player differences and within-player variation;
+# it does not measure an individual player's natural fluctuation alone.
+practical_accuracy <- test_predictions |> group_by(model) |>
+  summarise(n = n(), RMSE = sqrt(mean(residual^2)),
+            MAE = mean(abs(residual)),
+            R_squared = 1 - sum(residual^2) / outcome_sst,
+            RMSE_over_outcome_SD = sqrt(mean(residual^2)) / outcome_sd,
+            median_absolute_error = median(abs(residual)),
+            P90_absolute_error = as.numeric(quantile(abs(residual), .90)),
+            within_5_percent = 100 * mean(abs(residual) <= 5),
+            within_10_percent = 100 * mean(abs(residual) <= 10),
+            .groups = "drop")
+knitr::kable(practical_accuracy |>
+  select(model, n, RMSE, MAE, R_squared, RMSE_over_outcome_SD), digits = 4)
+knitr::kable(practical_accuracy |>
+  select(model, median_absolute_error, P90_absolute_error,
+         within_5_percent, within_10_percent), digits = 3)
+# Tolerances 5 and 10 are illustrative, not externally validated standards.
+# These are empirical hit rates, NOT prediction-interval coverage guarantees.
+# MAE is not a bound; individual errors can be much larger.
+tolerance_curve <- purrr::map_dfr(seq(0, 40, by = 1), function(tolerance) {
+  test_predictions |> group_by(model) |>
+    summarise(within_percent = 100 * mean(abs(residual) <= tolerance),
+              .groups = "drop") |>
+    mutate(tolerance_ADR = tolerance)
+})
+ggplot(tolerance_curve,
+       aes(tolerance_ADR, within_percent, color = model)) +
+  geom_line(linewidth = .8) +
+  geom_vline(xintercept = c(5, 10), linetype = "dotted", color = "gray50") +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(title = "Test predictions within an absolute-error tolerance",
+       subtitle = "5 and 10 ADR are illustrative tolerances",
+       x = "Maximum absolute error allowed (ADR)",
+       y = "Test predictions within tolerance (%)", color = "Model")
+error_scale <- bind_rows(
+  tibble(quantity = "Observed ADR sample SD", value = outcome_sd),
+  practical_accuracy |> transmute(quantity = paste(model, "RMSE"), value = RMSE))
+ggplot(error_scale, aes(x = reorder(quantity, value), y = value)) +
+  geom_col(fill = "#247BA0") + coord_flip() +
+  labs(title = "Prediction error compared with overall outcome variation",
+       x = NULL, y = "ADR units")
+# This analysis alone cannot establish ranking quality, betting utility,
+# causal effects, or a universally acceptable accuracy threshold.
+```
+
+```{r export-practical-accuracy, cache=FALSE}
+dir.create("outputs", showWarnings = FALSE)
+readr::write_csv(test_outcome_summary, "outputs/test_outcome_summary.csv")
+readr::write_csv(practical_accuracy, "outputs/test_practical_accuracy.csv")
+readr::write_csv(tolerance_curve, "outputs/test_tolerance_curve.csv")
+```
+
+# Conclusion
+
+## Summary of results
+
+On the held-out test data, the recent-average baseline achieved an RMSE of [baseline RMSE] and an MAE of [baseline MAE]. The model selected through validation, [model name], achieved an RMSE of [model RMSE] and an MAE of [model MAE]. This corresponds to a [X% reduction/increase] in RMSE relative to the baseline. Across the walk-forward validation periods, its performance relative to the baseline was [describe whether improvements were consistent or varied over time].
+
+The comparison of models with and without map-specific history showed [describe the observed difference]. For [model name], including these features changed test RMSE from [without-map RMSE] to [with-map RMSE]. This result suggests that map-specific history [provided additional predictive value / offered little additional predictive value] under the evaluation conditions used in this project.
+
+Together, these results indicate [state the main finding supported by the metrics]. The size of the improvement matters alongside which model performed best: a small reduction in prediction error would represent a modest refinement of the recent-average prediction. The remaining error reflects the limitations of the available predictors and modeling methods, as well as variation in player performance that this analysis does not explain.
+
+## Discussion
+
+This project began with a viewer’s question: in a game where individual performances often fluctuate, how much can historical data help us predict what comes next? Our results show that [main finding supported by the test results]. Relative to the recent-average baseline, the selected model produced [a substantial / a modest / no] improvement in predictive accuracy. This finding helps quantify the value of the features and methods examined, rather than relying on subjective impressions of a player’s recent form.
+
+Several limitations affect the interpretation of these results. ADR measures damage output but does not capture every aspect of a player’s contribution. Recent performance may also reflect changes in opponents, roles, or team composition rather than changes in individual form alone. Consequently, an association between historical features and future ADR does not establish why performance changes. The findings also apply primarily to players with sufficient recorded history and to the periods represented in the evaluation data.
+
+Future work could incorporate richer information about opponent strength, player roles, and roster changes. Prediction intervals could also help communicate uncertainty around each predicted ADR, provided that their coverage is evaluated on future matches. Extending the analysis to team win probabilities would require a separate team-level prediction task and an assessment of probability calibration.
+
+Ultimately, this project evaluates how much recent performance and map-specific history can improve next-map ADR predictions beyond a simple benchmark. Its contribution is to establish [the demonstrated predictive gain, or the lack of a consistent gain] under a chronological evaluation framework. This provides a concrete answer to a narrower version of the original question: how much useful information about a player’s next performance can we extract from their recorded past?
+
+# References and AI assistance
+
+[Add source citations and your own accurate disclosure of AI assistance,
+identifying the tools and the specific code chunks or tasks assisted.]
+
+# Reproducibility
+
+```{r session-info, cache=FALSE}
+sessionInfo()
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
