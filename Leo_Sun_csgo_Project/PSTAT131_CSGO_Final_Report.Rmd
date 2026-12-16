@@ -1,0 +1,1091 @@
+---
+title: "Predicting CS:GO Player Performance: How Much Can a Player's Recent History Tell Us About Their Next Map?"
+subtitle: "PSTAT 131 Final Project"
+author: "Leo Sun"
+date: "Fall 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5, fig.align = "center")
+library(tidyverse)
+library(knitr)
+theme_set(theme_minimal(base_size = 12))
+set.seed(131)
+
+# This report only reads saved results, so it knits in under a minute and does
+# not need data/players.csv. The results are produced by two scripts:
+#   1. 01_prepare_data.R -> results/prep.rds   (data preparation and features)
+#   2. 02_models.R       -> results/partA.rds, results/partB.rds (models)
+needed_files <- c("results/prep.rds", "results/partA.rds", "results/partB.rds")
+if (!all(file.exists(needed_files)))
+  stop("Missing ", paste(needed_files[!file.exists(needed_files)], collapse = ", "),
+       ". Run 01_prepare_data.R and then 02_models.R first.")
+prep <- readRDS("results/prep.rds")
+map_data <- prep$map_data
+observed_maps <- prep$observed_maps
+map_model_data <- prep$map_model_data
+```
+
+# Introduction
+
+## Background: what is CS:GO?
+
+CS:GO (Counter-Strike: Global Offensive) is a first-person shooter. In professional competitions, two teams, each comprising five players and a coach, compete against one another on various maps. Under the 2019 competition format studied in this project, a standard match on each map generally consists of 16–30 rounds; the team that wins 16 rounds first secures victory on that map, but if the score is tied (15–15), the match may go into overtime. Each overtime period is played as ‘first to 4’, meaning the team that wins four of the next six rounds takes the map. If the score is 3–3, the match continues (fun fact: the longest recorded CS match was 88 rounds, whilst the CS:2 record stands at 71 rounds. Due to match durations exceeding two hours, organizers were forced to grant both teams a toilet break). Depending on the format, a match may consist of one or more maps, such as BO1, BO3 and BO5 (in a BO n series, the team that wins (n+1)/2 of the rounds is declared the winner).
+
+There are many ways to measure a professional player’s performance. This project focuses primarily on ADR (Average Damage per Round), which is the total damage dealt by a player on a single map divided by the total number of rounds in the match. As each player starts every round with 100 health points, an ADR of 100 means that the player can, on average, deal damage equivalent to the full health of an opponent per round. Compared to the simple count of kills, ADR also reflects a player’s contribution in dealing damage to enemies without ultimately securing a kill.
+
+In addition, this project utilises other common professional competition metrics, including the kill-to-death ratio (K/D), the percentage of rounds in which a player secured a kill, an assist, survived or was finished off by a teammate (KAST), as well as the HLTV Rating (which is relatively subjective and provided for reference only) to measure a player’s overall performance.
+
+
+## Motivation
+
+As a regular viewer of professional CS:GO matches, I’ve always felt that this is a game where upsets are common. Even teams ranked among the world’s best can lose to opponents who are clearly weaker. The same player might perform exceptionally well in one match, only to underperform in the next. I believe the tournament schedule, the format, and the way FPS games rely on players’ form on the day could all be contributing factors to this phenomenon.
+
+My interest in this issue was first about the ‘Pick’Em’ prediction game at the Major. The Major is one of the most important professional CS:GO tournaments; players are required to predict which teams will progress through the various stages of the tournament and who will ultimately be crowned champions before each stage begins, and are awarded commemorative coins of varying tiers based on the results of their predictions. There is even a joke among the player community that winning a gold coin proves you know the game well enough, whilst winning a diamond coin suggests your way of thinking might be a little different from that of the average person.
+
+Whilst watching matches, I often hear commentators and spectators use the phrase ‘he’s been in great form recently’ to explain a player’s performance, or set higher expectations for his upcoming performance based on his past excellence on a particular map. This led me to wonder: to what extent are these judgements based on historical performance actually supported by data? Does a player’s strong performance over the past month mean he is more likely to perform well on the next map?
+
+As a team’s wins and losses are influenced by a variety of factors—such as teamwork, tactical arrangements and the strength of the opposition—I decided to start by examining individual performance to investigate the extent to which historical data can help us predict a professional player’s performance on the next map. Based on my experience of watching matches over the past few years, my current assessment is that it is either impossible or highly uncertain.
+
+
+## Research questions and approach
+
+This project centres on the following three research questions.
+
+1. Compared to simply using a player’s average ADR over the past 30 days, can various machine learning models predict their ADR on the next map more accurately?
+
+2. To what extent do different types of machine learning models differ in their predictive capabilities? Can more complex models yield significant improvements?
+
+3. Given knowledge of a player’s recent overall performance, would incorporating their historical performance on specific maps further improve prediction accuracy?
+
+As ADR is a continuous variable, this project treats it as a regression problem. I will use a player’s average ADR over the past 30 days as the baseline model and compare it with linear regression, elastic net regression, pruned decision trees, random forests and gradient boosting trees.
+
+To simulate a real-world pre-match prediction environment as closely as possible, where the match map is known, all predictor variables relating to a player’s historical performance will be constructed using only data prior to the match date. Even matches that have already concluded on the same day will not be included in that day’s historical statistics, to avoid information leakage.
+
+
+# Data
+
+## Data source
+
+The data used in this project is sourced from the CS:GO Professional Matches dataset published on Kaggle by mateusdmachado. This dataset was constructed by scraping publicly available match records from the professional match statistics website HLTV.org, and contains information on professional players’ performance, match results, map selection and match economy, among other details.
+
+This project primarily utilises the ‘players.csv’ file from this dataset. This file contains 383,317 records and 101 variables, covering matches played between 7 October 2015 and 27 February 2020. Each record represents a player’s performance in a single match, including the player ID, match ID, team affiliation, opponent, match map and various individual performance statistics. Upon verification, there are no duplicate combinations of player IDs and match IDs in the data.
+
+Data Citation
+
+mateusdmachado. (2020). CS:GO Professional Matches [Data set]. Kaggle. https://www.kaggle.com/datasets/mateusdmachado/csgo-professional-matches
+
+## Data Preparation
+
+The raw data is stored in wide format, with each row containing a player’s performance across up to three maps in a single match. For example, in a BO3 match, a player’s ADR on the first and second maps is stored in two separate variables: m1_adr and m2_adr. As this project aims to predict a player’s performance on a single map, the structure of the raw data must first be adjusted.
+
+I extracted the statistics for each map separately and then merged them into a long-format dataset, so that each row represents a player’s performance on a single map. For maps that were not actually played—such as the third map in a BO3 match that ended 2–0—the corresponding blank records were removed directly. These blank records result from the tournament format and must therefore be distinguished from cases where matches were actually played but statistics are missing.
+
+This project limits its scope to the year 2019. Selecting a single, complete year minimizes the impact on the analysis of changes in game versions, map pools and competitive environments across different years, whilst the match records from 2019 also provide a sufficiently large sample size for model training and evaluation.
+
+Following data structure transformation and year-based filtering, a total of 150,527 observations at the player and map levels were obtained. These data comprise 4,606 distinct professional players and 8,092 matches. These records will serve as the foundation for subsequent missing value analysis, exploratory data analysis and the construction of historical predictive variables.
+
+
+## Loading the raw data
+
+```{r load-data, eval=FALSE}
+# Shown for reference; this code runs in 01_prepare_data.R.
+player_path <- file.path("data", "players.csv")
+if (!file.exists(player_path)) {
+  stop("File not found: data/players.csv. Place this Rmd next to the data folder.")
+}
+players <- readr::read_csv(player_path, show_col_types = FALSE,
+                          guess_max = 100000)
+required <- c("date", "player_id", "match_id", "team", "opponent",
+              "best_of", paste0("map_", 1:3),
+              unlist(lapply(1:3, function(i)
+                paste0("m", i, "_", c("adr", "kills", "deaths", "rating", "kast")))))
+stopifnot(all(required %in% names(players)))
+players <- players |> mutate(date = as.Date(date))
+if (anyNA(players$date)) stop("Missing or invalid dates: inspect before continuing.")
+knitr::kable(tibble(raw_rows = nrow(players), raw_columns = ncol(players),
+                    first_date = min(players$date), last_date = max(players$date)))
+players |> count(player_id, match_id) |> filter(n > 1) |> head(10)
+```
+
+```{r raw-summary}
+prep$raw_summary |> kable(caption = "Raw players.csv: size and date range")
+```
+
+## Reshaping to one row per player per map
+
+```{r reshape-maps, eval=FALSE}
+# Shown for reference; this code runs in 01_prepare_data.R.
+map_data <- purrr::map_dfr(1:3, function(i) {
+  players |>
+    transmute(date, player_id, match_id, team, opponent, best_of,
+              map_slot = i,
+              map = .data[[paste0("map_", i)]],
+              adr = .data[[paste0("m", i, "_adr")]],
+              kills = .data[[paste0("m", i, "_kills")]],
+              deaths = .data[[paste0("m", i, "_deaths")]],
+              rating = .data[[paste0("m", i, "_rating")]],
+              kast = .data[[paste0("m", i, "_kast")]])
+}) |>
+  filter(date >= as.Date("2019-01-01"), date < as.Date("2020-01-01")) |>
+  mutate(map = stringr::str_trim(map)) |>
+  filter(!is.na(map), !map %in% c("", "Default", "TBA", "-"))
+
+# Empty map slots are removed; they do not automatically represent missing played maps.
+# These are initial records, not the final modeling sample.
+knitr::kable(tibble(player_map_rows = nrow(map_data),
+                    unique_players = n_distinct(map_data$player_id),
+                    unique_matches = n_distinct(map_data$match_id)))
+```
+
+```{r reshape-summary}
+tibble(player_map_rows = nrow(map_data),
+       unique_players = n_distinct(map_data$player_id),
+       unique_matches = n_distinct(map_data$match_id)) |> kable()
+```
+
+# Exploratory Data Analysis
+
+## Missing data
+
+Before exploring the variables, I check how much data is missing.
+
+```{r missingness}
+missing_table <- map_data |>
+  summarise(across(everything(), ~sum(is.na(.x)))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "missing_n") |>
+  mutate(missing_percent = 100 * missing_n / nrow(map_data))
+knitr::kable(missing_table, digits = 3)
+knitr::kable(map_data |> count(best_of, name = "player_map_records"))
+knitr::kable(map_data |> filter(!is.na(adr)) |> count(best_of))
+observed_maps <- map_data |> filter(!is.na(adr), best_of %in% c(1, 2, 3))
+```
+
+```{r missing-pattern}
+# Where do the missing ADR values occur? (2019 player-map records)
+miss <- map_data |> mutate(adr_missing = is.na(adr), month = format(date, "%Y-%m"))
+miss |> group_by(best_of) |>
+  summarise(records = n(), missing_adr = sum(adr_missing),
+            percent_missing = 100 * mean(adr_missing), .groups = "drop") |>
+  kable(digits = 3, caption = "Missing ADR by match format")
+miss |> group_by(month) |>
+  summarise(records = n(), missing_adr = sum(adr_missing),
+            percent_missing = 100 * mean(adr_missing), .groups = "drop") |>
+  kable(digits = 3, caption = "Missing ADR by month")
+miss |> group_by(map) |>
+  summarise(records = n(), missing_adr = sum(adr_missing),
+            percent_missing = 100 * mean(adr_missing), .groups = "drop") |>
+  arrange(desc(missing_adr)) |> kable(digits = 3, caption = "Missing ADR by map")
+# Are the missing values concentrated in a few matches?
+by_match <- miss |> group_by(match_id) |>
+  summarise(missing_adr = sum(adr_missing), records = n(),
+            missing_kills = sum(is.na(kills)), .groups = "drop") |>
+  filter(missing_adr > 0)
+tibble(matches_with_missing_adr = nrow(by_match),
+       total_missing_adr = sum(by_match$missing_adr),
+       max_missing_in_one_match = max(by_match$missing_adr),
+       matches_where_all_records_missing = sum(by_match$missing_adr == by_match$records),
+       missing_adr_also_missing_kills = sum(by_match$missing_kills)) |>
+  kable(caption = "Concentration of missing ADR across matches")
+```
+
+Before conducting exploratory data analysis, I first examined the missing values for each variable in the dataset. Out of 150,527 observations relating to players and maps, a total of 99 records were missing ADR values, accounting for 0.066 % of the total data. There were 87 missing records each for Kills, Deaths, Rating and KAST, accounting for 0.058 % of the total data. No missing values were found for the remaining variables.
+
+To gain a better understanding of whether these missing values followed any specific distribution patterns, I analyzed the ADR missing values separately by tournament format, month, map and match number. The results show that the 99 missing records were distributed across 70 different matches, with no single match having all its ADR records missing. Although the proportion of missing values was generally low across different months and maps, there were certain differences between the various match formats. In particular, the ADR missing rate for BO5 matches was 0.598 %, significantly higher than that of the other three formats. Therefore, even though the overall proportion of missing values is low, the possibility that these missing values may have influenced the analysis results cannot be entirely ruled out. My personal conjecture is that the HLTTV data scraped was inherently incomplete. This is because, apart from the major tournaments, many niche competitions have their own organizers, and there can be significant variations in the capabilities and equipment available to these organising teams (there have even been instances where the game was not installed on the competition computers). Data loss may occur when HLTTV obtains data from these organizers; this could be due to computers or servers failing to record data because players were disconnected, or other issues arising during the transcription process.
+
+As ADR is the target variable to be predicted in this project, I chose to directly remove records where ADR was missing. Given that this portion of the data accounts for only 0.066 % of all observations, the loss in sample size resulting from removing these records is very limited. Furthermore, imputing ADR using the mean or median might introduce artificially generated target values that are of little practical significance and could potentially affect the model’s ability to learn and evaluate players’ actual performance.
+
+Furthermore, I excluded all records from BO5 matches. The raw data could only record up to three maps per match, whilst BO5 matches could consist of up to five maps. This meant that players’ performances in some matches might not have been fully recorded, which could subsequently affect the calculation of their historical performance. To ensure consistency in data recording, I retained only BO1, BO2 and BO3 matches, and applied the same filtering criteria when constructing historical predictor variables.
+
+For any missing numerical predictor variables that may arise during the subsequent construction process, I imputed them using the median from the training data, and calculated the corresponding median separately for each cross-validation run to prevent information from the validation or test sets from influencing the data pre-processing.
+
+Following the above processing, a total of 148,432 valid player and map observation records were retained in the dataset, covering 4,588 different professional players. These data will be used for subsequent exploratory data analysis and the construction of historical features.
+
+## The outcome: ADR
+
+```{r eda-data}
+# Exploratory plots use all 2019 player-maps with an observed ADR.
+eda_data <- observed_maps
+```
+
+```{r adr-distribution}
+ggplot(eda_data, aes(x = adr)) +
+  geom_histogram(binwidth = 5, boundary = 0, fill = "#247BA0", color = "white") +
+  geom_vline(xintercept = median(eda_data$adr), linetype = "dashed") +
+  labs(title = "Distribution of ADR, 2019 professional maps",
+       subtitle = "Dashed line: median ADR",
+       x = "Average damage per round (ADR)", y = "Player-map records")
+```
+
+From the histogram, the ADR follows an overall bell-shaped distribution and exhibits a slight right-skew. The mean is 73.87, the median is 72.9, and the skewness is approximately 0.36. Half of the match records are concentrated between 61.2 and 85.4. This is because the game ends when five players from one team are eliminated, or when a planted bomb is either defused or detonated; consequently, players often choose to conserve their weapons to preserve their economy. As a result, it is highly unlikely for all players to be eliminated in a single round, meaning the total mean ADR is ≤100.
+
+Although the majority of records are concentrated around the mean, the ADR still exhibits significant fluctuation, with a standard deviation of 18.5. Approximately 5 % of the records are below 45.3, whilst another 5 % are above 105.7. This indicates significant variation in individual performance within professional matches, and has made me even more curious as to how much of this variation can be predicted based on players’ historical performance.
+
+As the ADR distribution does not exhibit severe skewness, and retaining the original units facilitates the interpretation of prediction errors in subsequent models, I have decided to use the raw ADR values directly for modeling.
+
+
+## ADR across maps
+
+```{r adr-by-map}
+ggplot(eda_data, aes(x = reorder(map, adr, FUN = median), y = adr)) +
+  geom_boxplot(fill = "#70C1B3", outlier.alpha = 0.12) +
+  coord_flip() +
+  labs(title = "ADR across maps, 2019", x = "Map", y = "ADR")
+```
+
+As different maps feature distinct terrain, engagement ranges and tactical characteristics, on some maps it is particularly difficult to secure advantageous positions; this often leads players to abandon offensive play in favour of conserving their weapons, thereby lowering the mean ADR. I had originally assumed that players might be more likely to inflict higher damage on certain maps. Consequently, I used box plots to compare the ADR distributions across different maps.
+
+From the chart, the ADR distributions for most maps are very similar, with their medians and interquartile ranges being quite close. Excluding Cobblestone, which has a very small sample size, the map with the highest median ADR is Vertigo at 74.4, whilst the lowest is Inferno at 72.0—a difference of just 2.4. Compared to the variations between different match records on the same map, this gap is very small.
+
+This result suggests that simply knowing which map the next match will be played on may not provide much information for predicting a player’s performance. However, even if the overall ADR distributions across different maps are similar, this does not mean that every player performs identically on each map. Certain players may still be more proficient on specific maps. Therefore, in subsequent analyses, I will further investigate whether a player’s individual historical performance on specific maps holds additional predictive value.
+
+
+## Map representation
+
+```{r map-counts}
+eda_data |> count(map) |>
+  ggplot(aes(x = reorder(map, n), y = n)) +
+  geom_col(fill = "#247BA0") + coord_flip() +
+  labs(title = "Number of player-map records by map, 2019",
+       x = "Map", y = "Player-map records")
+```
+
+Having compared the ADR distributions across different maps, as mentioned in the previous section, some maps had very few records due to having been absent from the tournament map pool for a period of time. I therefore examined the number of observations contained in each map in more detail. There are significant differences in sample size between the maps; Inferno and Mirage have the highest number of records, with 29,213 and 28,154 respectively, whilst the rotating maps—Vertigo, Cache and Cobblestone—have only 5,871, 4,070 and, the lowest of all, 20 records.
+
+Due to the excessively small sample sizes, the performance of just a few players could have a significant impact on the statistical results; it is therefore difficult to determine from these records whether a particular map truly favours higher ADR. Consequently, this imbalance in map sample sizes will also affect the subsequent prediction process. For maps with fewer match records, the historical information available on individual players is more limited, and the calculated historical averages may be less stable. Consequently, when constructing map-related predictive variables, I will also take into account the number of historical matches a player has played on that map, as well as instances where historical records for a map are lacking.
+
+
+## How much history does each player have?
+
+```{r player-history-counts}
+eda_data |> count(player_id) |>
+  ggplot(aes(x = n)) +
+  geom_histogram(binwidth = 10, boundary = 0, fill = "#70C1B3", color = "white") +
+  labs(title = "Number of 2019 maps per player",
+       x = "Maps with observed ADR", y = "Players")
+```
+
+From the histogram, there are very marked differences in the frequency of participation among players, with the overall distribution showing a significant right-skew. In 2019, the median number of maps played per player was just 7, and approximately 56 % of players appeared in fewer than 10 matches throughout the year. At the same time, approximately 11 % of players have a competition record spanning at least 100 maps, accounting for over 60 % of the observed data. This is because only strong and consistent players and teams possess the capacity to compete regularly. However, due to the relative ease of forming teams, the abundance of tournaments, the multitude of available slots and the generous prize pools, a large number of players choose to compete only to fade from view after a brief flurry of activity.
+
+This disparity poses a challenge when predicting a player’s recent form. If a player has only competed on one or two maps, a single exceptionally good or exceptionally poor performance could significantly alter their average ADR. In such cases, relying directly on historical averages may fail to accurately reflect the player’s typical level of performance.
+
+With this in mind, and as I wished to ensure a sufficiently large data set, I decided to require that each player have at least five maps with recorded ADR data within the 30 days prior to the target match before that record was included in the final modeling data set. This restriction reduces the instability caused by an insufficient historical sample, but it also means that the findings of this project will be more applicable to professional players who have been competing consistently in recent times; for newcomers and players who have not competed for a long time, the predictive power remains limited.
+
+## Constructing the historical predictors
+
+```{r historical-adr, eval=FALSE}
+# Shown for reference; this code runs in 01_prepare_data.R.
+# History currently uses 2019 only; early January is a warm-up period.
+# For target day d, use [d - 30, d), excluding ALL same-day maps.
+# Use player_id across teams so transfers do not reset player history.
+add_adr_history <- function(df) {
+  df <- arrange(df, date, match_id, map_slot)
+  days <- as.integer(df$date)
+  unique_days <- unique(days)
+  history <- purrr::map_dfr(unique_days, function(d) {
+    past <- which(days >= d - 30L & days < d)
+    n <- length(past) # df contains only maps with observed ADR
+    tibble(
+      date = as.Date(d, origin = "1970-01-01"),
+      prior_maps_30d = n,
+      prior_adr_30d = if (n > 0L) mean(df$adr[past]) else NA_real_,
+      history_first_date = if (n > 0L) min(df$date[past]) else as.Date(NA),
+      history_last_date = if (n > 0L) max(df$date[past]) else as.Date(NA)
+    )
+  })
+  left_join(df, history, by = "date", relationship = "many-to-one")
+}
+
+# These checks deliberately exercise the 30-day boundary and same-day exclusion.
+# Jan 31 includes Jan 1 and Jan 30, but not either Jan 31 outcome.
+toy <- tibble(date = as.Date(c("2019-01-01", "2019-01-30",
+                               "2019-01-31", "2019-01-31", "2019-02-01")),
+              match_id = 1:5, map_slot = 1L, adr = c(10, 30, 100, 200, 50))
+toy_result <- add_adr_history(toy)
+stopifnot(
+  toy_result$prior_maps_30d[1] == 0L,
+  all(toy_result$prior_maps_30d[3:4] == 2L),
+  all(toy_result$prior_adr_30d[3:4] == 20),
+  toy_result$prior_maps_30d[5] == 3L,
+  isTRUE(all.equal(toy_result$prior_adr_30d[5], 110))
+)
+
+history_data <- observed_maps |>
+  group_by(player_id) |>
+  group_modify(~add_adr_history(.x)) |>
+  ungroup()
+```
+
+```{r history-checks, eval=FALSE}
+# Shown for reference; this code runs in 01_prepare_data.R.
+with_history <- history_data |> filter(prior_maps_30d > 0)
+stopifnot(
+  nrow(history_data) == nrow(observed_maps),
+  all(with_history$history_last_date < with_history$date),
+  all(with_history$history_first_date >= with_history$date - 30),
+  all(is.finite(with_history$prior_adr_30d))
+)
+# Verify the efficient per-day calculation against a direct lookup
+# for 20 reproducibly sampled target rows.
+set.seed(131)
+check_rows <- sample.int(nrow(history_data), min(20L, nrow(history_data)))
+for (j in check_rows) {
+  target <- history_data[j, ]
+  prior <- observed_maps |>
+    filter(player_id == target$player_id,
+           date >= target$date - 30, date < target$date)
+  stopifnot(nrow(prior) == target$prior_maps_30d)
+  if (nrow(prior) > 0) {
+    stopifnot(isTRUE(all.equal(mean(prior$adr), target$prior_adr_30d)))
+  }
+}
+```
+
+```{r history-sample}
+# Modeling sample: at least 5 earlier maps with observed ADR in the past 30 days.
+# (model_data <- history_data |> filter(prior_maps_30d >= 5L) in 01_prepare_data.R)
+knitr::kable(tibble(
+  stage = c("Observed ADR (BO1/BO2/BO3, 2019)", "At least 5 earlier maps in 30 days",
+            "Excluded: insufficient recent history"),
+  records = c(nrow(observed_maps), nrow(map_model_data),
+              nrow(observed_maps) - nrow(map_model_data))))
+```
+
+As the long-term form of esports players tends to fluctuate significantly on average, and their performance is heavily influenced by age, their form from a few months ago may no longer accurately reflect their current situation. On the other hand, if one considers only the most recent one or two matches, the results are easily subject to chance. Therefore, I have chosen to use the past 30 days as the time window for assessing a player’s recent performance.
+
+For each match record, I used the player’s unique ID to identify all valid maps they played within the 30 days preceding the match date, and calculated the corresponding historical statistics. Even if a player changed teams during this period, their previous individual match records were retained.
+
+To avoid data leakage, I excluded all match records from the day of the target match. As a single match may consist of multiple maps, using performance data from other maps played on the same day for prediction could introduce information that was not available prior to the start of the match. I also verified the boundaries of the time window and the accuracy of the historical data calculations using manually constructed examples and randomly sampled match records.
+
+After requiring each player to have at least five eligible historical maps, 106,889 observations were ultimately retained, accounting for approximately 72 % of the cleaned data, involving 1,892 players and 6,935 matches.
+
+
+## Map-specific history
+
+
+```{r map-history, eval=FALSE}
+# Shown for reference; this code runs in 01_prepare_data.R.
+# Reuse the tested window function within player AND map groups.
+# All history remains strictly earlier than the target date.
+map_history <- observed_maps |>
+  group_by(player_id, map) |>
+  group_modify(~add_adr_history(.x)) |>
+  ungroup() |>
+  select(player_id, match_id, map_slot,
+         prior_map_n_30d = prior_maps_30d,
+         prior_map_adr_raw_30d = prior_adr_30d,
+         map_history_first_date = history_first_date,
+         map_history_last_date = history_last_date)
+
+map_model_data <- model_data |>
+  left_join(map_history, by = c("player_id", "match_id", "map_slot"),
+            relationship = "one-to-one") |>
+  mutate(
+    no_map_history = as.integer(prior_map_n_30d == 0L),
+    prior_map_adr_30d = coalesce(prior_map_adr_raw_30d, prior_adr_30d)
+  )
+# No extra rows are dropped for sparse map history: all ablation models
+# can be evaluated on exactly the same target records.
+```
+
+```{r map-history-checks, eval=FALSE}
+# Shown for reference; this code runs in 01_prepare_data.R.
+stopifnot(
+  nrow(map_model_data) == nrow(model_data),
+  !anyNA(map_model_data$prior_map_n_30d),
+  all(map_model_data$prior_map_n_30d <= map_model_data$prior_maps_30d),
+  all(is.finite(map_model_data$prior_map_adr_30d))
+)
+has_map_history <- map_model_data |> filter(prior_map_n_30d > 0L)
+stopifnot(
+  all(has_map_history$map_history_last_date < has_map_history$date),
+  all(has_map_history$map_history_first_date >= has_map_history$date - 30)
+)
+# Direct lookups check player, target map, calendar window, and fallback.
+set.seed(132)
+map_check_rows <- sample.int(nrow(map_model_data), min(30L, nrow(map_model_data)))
+for (j in map_check_rows) {
+  target <- map_model_data[j, ]
+  prior <- observed_maps |>
+    filter(player_id == target$player_id, map == target$map,
+           date >= target$date - 30, date < target$date)
+  stopifnot(nrow(prior) == target$prior_map_n_30d)
+  expected <- if (nrow(prior) > 0L) mean(prior$adr) else target$prior_adr_30d
+  stopifnot(isTRUE(all.equal(expected, target$prior_map_adr_30d)))
+}
+# A controlled example verifies that another map is not included.
+toy_maps <- toy |> mutate(player_id = 1L, map = c("A", "B", "A", "B", "A"))
+toy_map_result <- toy_maps |>
+  group_by(player_id, map) |> group_modify(~add_adr_history(.x)) |> ungroup()
+stopifnot(
+  toy_map_result$prior_adr_30d[toy_map_result$match_id == 3L] == 10,
+  toy_map_result$prior_adr_30d[toy_map_result$match_id == 4L] == 30,
+  toy_map_result$prior_adr_30d[toy_map_result$match_id == 5L] == 100
+)
+```
+
+```{r map-history-coverage}
+coverage <- map_model_data |>
+  mutate(history_group = case_when(
+    prior_map_n_30d == 0L ~ "0 (overall ADR used instead)",
+    prior_map_n_30d <= 2L ~ "1-2 earlier maps",
+    prior_map_n_30d <= 4L ~ "3-4 earlier maps",
+    TRUE ~ "5+ earlier maps")) |>
+  count(history_group, name = "records") |>
+  mutate(percent = 100 * records / sum(records))
+knitr::kable(coverage, digits = 1,
+             col.names = c("Earlier maps on the same map (30 days)", "Records", "Percent"))
+```
+
+When watching CS:GO matches, I often hear commentators mention that a particular map is one on which a certain player excels—for example, how long-range maps favour snipers. Although the previous analysis showed that the overall ADR distribution across different maps is very similar, I still wanted to investigate whether a player’s historical performance on a specific map could help us predict their next performance more accurately.
+
+Therefore, in addition to calculating a player’s overall average ADR over the past 30 days, I have also calculated their average ADR on the target map and the number of matches they have played on that map. In this way, when a player is about to compete on Mirage, the model can take into account both their recent overall performance and their recent performance on Mirage.
+
+However, not all players have competed on the target map within the past 30 days. In such cases, I use the player’s overall average ADR over the past 30 days as a proxy, whilst creating a binary variable to indicate whether the player lacks historical data for the target map. This avoids having to discard a large number of otherwise valid observations due to a lack of data for a specific map, whilst ensuring that the same sample is used when subsequently comparing different combinations of features.
+
+Statistical results show that approximately 9.9 % of observations have no recent historical data for the target map, whilst a further 35.5 % have historical data for only one or two relevant maps. This means that for nearly half of the observations, we can only estimate a player’s performance on a specific map based on a very limited sample. Even if a player is indeed more proficient on certain maps, it may be difficult to accurately capture this difference with such a small amount of historical data.
+
+
+## Additional form statistics
+
+```{r additional-history, eval=FALSE}
+# Shown for reference; this code runs in 01_prepare_data.R.
+# Feature histories contain only observed-ADR maps in the chosen scope.
+safe_mean <- function(x) {
+  x <- x[is.finite(x)]
+  if (length(x)) mean(x) else NA_real_
+}
+extra_history <- observed_maps |> group_by(player_id) |>
+  group_modify(function(.x, .y) {
+    days <- as.integer(.x$date)
+    purrr::map_dfr(unique(days), function(d) {
+      past <- .x[days >= d - 30L & days < d, ]
+      paired <- is.finite(past$kills) & is.finite(past$deaths)
+      total_deaths <- sum(past$deaths[paired])
+      tibble(date = as.Date(d, origin = "1970-01-01"),
+             prior_adr_sd_30d = if (nrow(past) >= 2L) sd(past$adr) else NA_real_,
+             prior_rating_30d = safe_mean(past$rating),
+             prior_kast_30d = safe_mean(past$kast),
+             prior_kd_30d = if (any(paired) && total_deaths > 0)
+               sum(past$kills[paired]) / total_deaths else NA_real_)
+    })
+  }) |> ungroup()
+map_model_data <- map_model_data |>
+  left_join(extra_history, by = c("player_id", "date"), relationship = "many-to-one")
+stopifnot(nrow(map_model_data) == nrow(model_data))
+# Direct checks against raw histories for a reproducible sample.
+set.seed(134)
+for (j in sample.int(nrow(map_model_data), min(20L, nrow(map_model_data)))) {
+  target <- map_model_data[j, ]
+  past <- observed_maps |> filter(player_id == target$player_id,
+      date >= target$date - 30, date < target$date)
+  paired <- is.finite(past$kills) & is.finite(past$deaths)
+  den <- sum(past$deaths[paired])
+  expected_kd <- if (any(paired) && den > 0) sum(past$kills[paired]) / den else NA_real_
+  stopifnot(isTRUE(all.equal(target$prior_adr_sd_30d, sd(past$adr))),
+            isTRUE(all.equal(target$prior_rating_30d, safe_mean(past$rating))),
+            isTRUE(all.equal(target$prior_kast_30d, safe_mean(past$kast))),
+            isTRUE(all.equal(target$prior_kd_30d, expected_kd)))
+}
+map_model_data <- map_model_data |>
+  mutate(days_since_last = as.numeric(date - history_last_date))
+```
+
+In addition to average ADR, I also wish to describe a player’s recent form from other perspectives. For example, two players may have the same average ADR, but one may perform consistently across every match, whilst the other may frequently fluctuate between exceptionally good and exceptionally poor performances. To capture this difference, I have calculated the standard deviation of each player’s ADR over the past 30 days.
+
+I have also included each player’s average HLTV Rating over the past 30 days (where a higher score indicates better performance), their average KAST, and the ratio of total kills to total deaths. These metrics provide additional insights from different perspectives, such as overall performance, round contribution, and performance in terms of kills and survival. Furthermore, I have recorded the number of days since a player’s last match, in the hope of understanding whether there is a correlation between the interval between matches and performance in the subsequent match.
+
+All these variables were calculated using the same 30-day historical window. Ultimately, I obtained 10 numerical historical predictor variables and one categorical variable indicating the target map, making a total of 11 predictor variables.
+
+## Relationship between recent form and next-map ADR
+
+```{r recent-vs-target}
+ggplot(map_model_data, aes(x = prior_adr_30d, y = adr)) +
+  geom_bin_2d(bins = 45) +
+  scale_fill_viridis_c(trans = "log10") +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed", color = "red") +
+  geom_smooth(method = "lm", se = FALSE, color = "black") +
+  labs(title = "Recent 30-day ADR versus next-map ADR",
+       subtitle = "Red dashed line: next ADR equals recent ADR. Black line: least-squares fit.",
+       x = "Mean ADR on earlier maps in the past 30 days",
+       y = "ADR on the target map", fill = "Records")
+```
+
+After constructing the historical predictor variables, I first examined the relationship between a player’s average ADR over the past 30 days and the actual ADR on the next map. This was also one of the questions that interested me most when I began this project.
+
+From the graph, there is indeed a positive correlation between recent average ADR and the ADR on the next map. Players who have performed well recently typically also have higher expected performance on the next map. However, the correlation coefficient between the two is only 0.21, and even when recent average ADRs are very close, there are still significant differences in actual performance across different observations.
+
+The red dotted line in the graph represents a scenario where a player’s performance on the next map is exactly the same as their average performance over the past 30 days; however, the slope of the actual fitted regression line is only approximately 0.53. This implies that when the recent average ADRs of two players differ by 10 points, according to this regression line, their expected ADRs on the next map differ by only about 5.3 points.
+
+This phenomenon is consistent with the concept of regression to the mean in statistics. Players who have performed exceptionally well recently may find it difficult to maintain the same level in their next match, whilst those who have performed poorly recently may see some recovery.
+
+Subsequent model comparisons will examine whether machine learning can reduce the overall prediction error by adjusting these more extreme predicted values.
+
+
+## Correlations among the predictors
+
+```{r correlation-plot, fig.width=8, fig.height=7}
+cor_vars <- map_model_data |>
+  select(adr, prior_adr_30d, prior_map_adr_30d, prior_rating_30d, prior_kast_30d,
+         prior_kd_30d, prior_adr_sd_30d, prior_maps_30d, prior_map_n_30d,
+         days_since_last, no_map_history)
+cor_long <- cor(cor_vars) |> as.data.frame() |> rownames_to_column("var1") |>
+  pivot_longer(-var1, names_to = "var2", values_to = "r") |>
+  mutate(var1 = factor(var1, levels = names(cor_vars)),
+         var2 = factor(var2, levels = rev(names(cor_vars))))
+ggplot(cor_long, aes(var1, var2, fill = r)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", r)), size = 3) +
+  scale_fill_gradient2(low = "#B2182B", mid = "white", high = "#2166AC", limits = c(-1, 1)) +
+  labs(title = "Correlation matrix: next-map ADR and historical predictors",
+       x = NULL, y = NULL, fill = "Correlation") +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+To gain a better understanding of the relationship between each predictor variable and the ADR on the next map, I plotted a heatmap of correlation coefficients. The results show that the average ADR over the past 30 days exhibits the strongest correlation with the target variable, with a correlation coefficient of approximately 0.21, followed by recent rating, the average ADR on a specific map, and K/D, with correlation coefficients of approximately 0.17, 0.15 and 0.15 respectively. By contrast, there was virtually no linear correlation between the number of recent matches played and the number of days since the last match, and the target variable. In summary, whilst the direction of the relationship aligns with our initial expectations, the correlation coefficients are relatively low.
+
+Another noteworthy phenomenon is that there are strong correlations between some of the predictor variables. For example, a player with a high recent ADR typically also has a high Rating and K/D. Although these variables measure a player’s performance from different perspectives, the information they provide largely overlaps.
+
+This situation may lead to multicollinearity in a standard linear regression model, resulting in unstable estimates for some regression coefficients. Therefore, in the subsequent modeling process, I will employ Elastic Net regression to investigate whether regularization can improve the model’s predictive performance. At the same time, I will also utilise models such as Random Forests and Gradient Boosting Trees—which are capable of capturing non-linear relationships and variable interactions—to examine whether these variables can provide predictive information that simple correlation coefficients fail to reflect.
+
+
+# Setting Up the Models
+
+## The final data set
+
+```{r final-data}
+predictor_vars <- c("prior_adr_30d", "prior_maps_30d", "days_since_last",
+                    "prior_adr_sd_30d", "prior_rating_30d", "prior_kast_30d",
+                    "prior_kd_30d", "prior_map_adr_30d", "prior_map_n_30d",
+                    "no_map_history", "map")
+final_data <- map_model_data |>
+  select(date, player_id, match_id, map_slot, adr, all_of(predictor_vars))
+dim(final_data)
+```
+
+The modeling data set has 106,889 player-map records, the outcome `adr`, and 11 predictors: 10 numeric historical summaries and the categorical `map`. Every variable is defined in the accompanying codebook. The identifiers (`player_id`, `match_id`, `date`, `map_slot`) are kept for bookkeeping but are not used as predictors.
+
+## Training/testing split
+
+
+```{r split-code, eval=FALSE}
+# From 02_models.R
+# All records of one match go to the same side of the split (group = match_id).
+# Grouped splits need a stratification variable that is constant within a
+# match, so the split is stratified on each match's mean ADR.
+model_data <- model_data |>
+  group_by(match_id) |> mutate(match_mean_adr = mean(adr)) |> ungroup()
+set.seed(131)
+split_A <- group_initial_split(model_data, group = match_id, prop = 0.8,
+                               strata = match_mean_adr)
+train_A <- training(split_A)
+test_A  <- testing(split_A)
+```
+
+```{r load-results}
+# Results produced by 02_models.R (see "Model building" below).
+partA <- readRDS("results/partA.rds")
+partB <- readRDS("results/partB.rds")
+tibble(set = c("Training", "Testing"),
+       records = c(partA$train_n, partA$test_n),
+       proportion = c(partA$train_n, partA$test_n) / (partA$train_n + partA$test_n)) |>
+  kable(digits = 3)
+partA$strata_check |> kable(digits = 2, caption = "Mean and SD of ADR in each set")
+tibble(training_matches = partA$train_matches, testing_matches = partA$test_matches,
+       matches_in_both_sets = partA$shared_matches) |>
+  kable(caption = "Matches in each set")
+```
+
+I randomly split the data into a training set and a test set in a ratio of approximately 80 % to 20 %. As players in the same match share the same playing environment and their performances may influence one another, I chose to group the data by match ID first, ensuring that all records from the same match were assigned to the same dataset.
+
+To ensure that the ADR distributions in the training and test sets were as similar as possible, I calculated the average ADR of all valid records in each match and used this as the basis for stratified sampling. This variable was used solely for data partitioning and was not included among the model’s predictor variables.
+
+Ultimately, the training set comprised 85,513 records and the test set 21,376 records, with no overlapping matches between the two datasets. The mean ADR for the training and test sets was 74.32 and 74.39 respectively, with standard deviations of 18.31 and 18.35. This indicates that the two datasets are very similar in terms of both the average level and the degree of variation in ADR.
+
+### Limitations of the Random Split
+
+```{r overlap-check}
+# Indirect overlap: a test record's ADR is part of the 30-day history of later
+# training records of the same player (it is never part of its own predictors).
+test_keys <- partA$test_keys |> mutate(in_test = TRUE)
+keyed <- map_model_data |>
+  left_join(test_keys, by = c("player_id", "match_id", "map_slot", "date")) |>
+  mutate(in_test = coalesce(in_test, FALSE))
+train_dates <- keyed |> filter(!in_test) |> select(player_id, train_date = date)
+test_rows <- keyed |> filter(in_test) |> select(player_id, match_id, map_slot, date)
+feeds_training <- test_rows |>
+  inner_join(train_dates, by = "player_id", relationship = "many-to-many") |>
+  filter(train_date > date, train_date <= date + 30) |>
+  distinct(player_id, match_id, map_slot)
+tibble(test_records = nrow(test_rows),
+       test_records_in_history_of_a_training_record = nrow(feeds_training),
+       percent = 100 * nrow(feeds_training) / nrow(test_rows)) |>
+  kable(digits = 1, caption = "Test records whose ADR enters a later training record's predictors")
+```
+
+Although grouping matches according to match ID can prevent the same match from appearing in both the training set and the test set simultaneously, random allocation still presents a problem. As most of the predictor variables in this study are constructed based on a player’s performance over the past 30 days, a match assigned to the test set may still be used in the calculation of historical features for one of that player’s subsequent matches in the training set. 
+
+To understand the extent of this issue, I examined how many records in the test set were used to construct historical features for subsequent training set matches. The results showed that, out of 21,376 test records, 19,212 were used in this process, accounting for 89.9 % of the test set.
+
+Although the predictive variables for each record utilised only information prior to the match date, random partitioning cannot fully simulate the actual scenario of predicting future matches. Therefore, I have primarily used the results from this section to compare the performance of different models, whilst in subsequent analyses I have re-partitioned the data chronologically to further evaluate the models’ ability to predict future matches.
+
+
+## Preprocessing recipe
+
+Before building the model, I pre-processed the predictors using the `recipes` package in R. For any missing values in the numerical predictors, I imputed them using the median of the respective variable. As the map name is a categorical variable, I converted it into dummy variables, retaining one reference category. I also handled new categories that did not appear during training and removed predictors that remained constant.
+
+As there were significant differences in the numerical ranges of the various predictors—for example, ADR typically ranges around several tens, whilst K/D is usually close to 1—I standardized all numerical predictors so that their mean in the training data was 0 and their standard deviation was 1.
+
+To avoid data leakage, during the cross-validation process, the pre-processing parameters for each fold were calculated solely based on that fold’s training subset and then applied to the corresponding validation subset. When finally building the model, I used the full training set to determine the pre-processing parameters and applied the same transformations to the test set.
+
+
+```{r recipe-code, eval=FALSE}
+# From 02_models.R
+make_recipe <- function(train, vars) {
+  recipe(as.formula(paste("adr ~", paste(vars, collapse = " + "))), data = train) |>
+    step_impute_median(all_numeric_predictors()) |>
+    step_novel(all_nominal_predictors()) |>
+    step_dummy(all_nominal_predictors()) |>
+    step_zv(all_predictors()) |>
+    step_normalize(all_numeric_predictors())
+}
+```
+
+After dummy coding, the recipe produces `r partA$n_encoded_predictors` numeric columns.
+
+
+## K-fold cross-validation
+
+Most machine learning models contain hyperparameters that require manual selection, such as the depth of a decision tree and the strength of regularization. To select these parameters without using a test set, I performed five-fold cross-validation on the training set.
+
+As with the previous data partitioning method, I grouped the data by match ID and performed stratified sampling based on the average ADR for each match, dividing the training set into five subsets of roughly equal size. On each occasion, four of these subsets were used to train the model, whilst the remaining subset was used for validation. This process was repeated five times, ensuring that each record had the opportunity to serve as validation data. Finally, I calculated the average RMSE across the five validation runs to evaluate the model’s predictive performance.
+
+All models and their various hyperparameter combinations utilised the same five-fold split to ensure a fair comparison. Compared to using a single split between the training and validation sets, five-fold cross-validation also reduces the impact of random splitting on the model evaluation results.
+
+
+```{r folds-code, eval=FALSE}
+# From 02_models.R
+set.seed(131)
+folds_A <- group_vfold_cv(train_A, group = match_id, v = 5, strata = match_mean_adr)
+```
+
+## Performance metric
+
+Models are compared with the **root mean squared error (RMSE)**:
+
+$$\text{RMSE} = \sqrt{\frac{1}{n}\sum_{i=1}^{n}(y_i - \hat y_i)^2},$$
+
+$y_i$ is a player's actual ADR 
+
+$\hat y_i$ is the prediction
+
+RMSE is measured in ADR units, and lower is better
+
+As a reference point, every table also includes the **baseline**: predicting each player's next ADR as their recent 30-day average ADR.
+
+# Model Building
+
+## The five model types
+
+I fit five types of regression models.
+
+- **Linear Regression:** This method uses ordinary least squares (OLS) and assumes that the conditional mean of ADR is a linear combination of the predictor variables. The model has no hyperparameters that require adjustment. I chose linear regression because it is simple and easy to interpret, whilst also helping to determine whether the linear relationship between a player’s recent performance and their ADR on the next map is sufficient for prediction.
+
+- **Elastic Net:** As ADR, K/D, KAST and Rating all reflect a player’s individual performance to some extent, there may be strong correlations between these predictors. Therefore, I have chosen Elastic Net to investigate whether regularization can improve the model’s predictive ability. This model adds a penalty term to the linear regression, reducing the risk of overfitting by contracting the regression coefficients towards zero. `penalty` controls the strength of regularization, whilst `mixture` controls the type of regularization. When `mixture` is set to 0, the model behaves as Ridge regression; when it is set to 1, the model behaves as Lasso regression, allowing some regression coefficients to be directly shrunk to zero; values between these two combine the characteristics of both methods. I selected 20 values for `penalty` ranging from $10^{-4}$ to $10$, and 5 values for `mixture` ranging from 0 to 1, testing a total of 100 parameter combinations.
+
+- **Pruned Decision Tree:** I chose a decision tree because there may be a non-linear relationship between a player’s performance and the predictor variables. For example, whilst two players may both have an average ADR of 90 over the past 30 days, the historical performance of a player who has participated in 5 maps may carry different weighting compared to that of a player who has participated in 30 maps. Decision trees can capture such interactions between variables. The model continuously partitions the data, grouping records with similar ADR values together, and prunes the tree using the `cost_complexity` parameter. The higher this parameter value, the simpler the resulting decision tree. I selected 12 parameter values ranging from $10^{-5}$ to approximately 0.03 for testing.
+
+- **Random Forest:** As a single decision tree is susceptible to variations in the training data, I chose Random Forest to investigate whether combining the predictions of multiple decision trees could improve the model’s stability and accuracy. A Random Forest constructs multiple decision trees through with-replacement random sampling; at each node split, it randomly selects `mtry` predictor variables as candidate variables, and finally averages the predictions from all decision trees. I adjusted three hyperparameters: `mtry` (2, 5, 9, 14), the minimum node sample size `min_n` (20, 200) and the number of decision trees `trees` (100, 200, 300), testing a total of 24 parameter combinations. The maximum value of `mtry` is set below the total number of pre-processed predictors to preserve the characteristic of random variable selection at each split.
+
+- **Boosted Trees:** I chose Boosted Trees because there may be complex relationships between a player’s recent form, the number of matches played, and their performance on specific maps; I hoped to capture these patterns by progressively correcting prediction errors. Unlike Random Forests, Boosted Trees construct multiple smaller decision trees sequentially, with each new tree attempting to correct the prediction errors left by the previous model. I adjusted three hyperparameters: the learning rate `learn_rate` (0.02, 0.1), which controls the contribution of each tree; the tree depth `tree_depth` (1, 3, 5), which controls the complexity of a single tree; and the number of decision trees `trees` (ranging from 100 to 800 in increments of 100). In total, I tested 48 parameter combinations.
+
+
+
+## Fitting procedure
+
+As model training and hyperparameter tuning take approximately one hour, I have saved this section of code separately in the `02_models.R` file and saved the results; I will then retrieve these results directly in the report to avoid having to retrain the model each time a report is generated.
+
+For each fold in the five-fold cross-validation, I first use the training set to determine the parameters required for data pre-processing, and apply the same pre-processing method to both the training and validation sets. I then fit different models and their hyperparameter combinations on the training set, make predictions on the validation set, and record the corresponding RMSE and MAE values.
+
+To reduce computation time, when tuning the number of trees for Random Forest and Boosted Trees, I train a model with the maximum number of trees only once for each set of other hyperparameters. For example, for Boosted Trees, I first trained a model comprising 800 trees, and then made predictions and evaluations using the first 100, 200, and so on up to 800 trees. This avoids redundant model training and improves the efficiency of hyperparameter tuning.
+
+The complete code can be found in `02_models.R`.
+
+
+# Model Results
+
+## Comparing the best version of each model
+
+```{r cv-compare}
+best_cv <- partA$best_by_model |>
+  mutate(model = fct_reorder(model, mean_rmse))
+best_cv |>
+  select(Model = model, `Best setting` = setting, `CV RMSE` = mean_rmse,
+         `Std. error` = std_err, `CV MAE` = mean_mae) |>
+  kable(digits = 3)
+ggplot(best_cv, aes(x = model, y = mean_rmse,
+                    fill = model == "Baseline")) +
+  geom_col(width = 0.6) +
+  geom_errorbar(aes(ymin = mean_rmse - std_err, ymax = mean_rmse + std_err), width = 0.2) +
+  coord_cartesian(ylim = c(17.5, 18.4)) +
+  scale_fill_manual(values = c(`TRUE` = "gray60", `FALSE` = "#247BA0"), guide = "none") +
+  labs(title = "Cross-validated RMSE of the best setting of each model",
+       subtitle = "Error bars: +/- 1 standard error across the 5 folds. Note the zoomed y-axis.",
+       x = NULL, y = "Mean CV RMSE (ADR)") +
+  theme(axis.text.x = element_text(angle = 20, hjust = 1))
+```
+
+All five models outperformed the baseline model—which simply used the players’ average ADR over the past 30 days—in cross-validation. The baseline model had an average RMSE of 18.226; the best-performing model was Boosted Trees, with an RMSE of 17.835, representing a reduction of approximately 2.15 % compared to the baseline model. Random Forest performed closely behind, with an RMSE of 17.839. Elastic Net and Linear Regression yielded almost identical results, both with an RMSE of 17.851. Pruned Decision Trees performed relatively poorly, with an RMSE of 17.904.
+
+Although Boosted Trees achieved the lowest RMSE, the gap between the different models was smaller than I had anticipated. The difference in RMSE between Boosted Trees and Random Forest was only 0.004, and even when compared with the simplest model, Linear Regression, the gap was merely 0.016. These results suggest that, given the predictor variables used in this study, increasing model complexity did not yield a significant improvement in predictive performance.
+
+One possible explanation is the phenomenon of mean reversion observed earlier during exploratory data analysis. Using the recent average ADR directly for prediction may overestimate players who have performed particularly well recently, whilst underestimating those who have performed poorly. Even simple linear regression can correct this issue to some extent, which may explain why linear regression has been able to achieve predictive performance close to that of more complex models.
+
+
+## Tuning results by model
+
+### Elastic net
+
+```{r tune-en}
+en_res <- partA$cv_summary |> filter(model == "Elastic net") |>
+  mutate(mixture = as.numeric(str_match(setting, "mixture=([0-9.]+)")[, 2]),
+         penalty = as.numeric(str_match(setting, "penalty=([0-9.]+)")[, 2]))
+ggplot(en_res, aes(penalty, mean_rmse, color = factor(mixture))) +
+  geom_line() + geom_point(size = 1) + scale_x_log10() +
+  labs(title = "Elastic net: CV RMSE by penalty and mixture",
+       x = "Penalty (log scale)", y = "Mean CV RMSE", color = "Mixture")
+```
+
+From the figure, when the penalty is small, there is virtually no difference in the RMSE corresponding to different mixture values. When the penalty increases to approximately 0.1 or higher, the model’s prediction error begins to rise, with Lasso increasing at the fastest rate, whilst the change in Ridge is relatively small. This suggests that excessive regularization may cause the model to lose some useful predictive information.
+
+The best-performing combination of parameters is mixture = 0.25 and penalty = 0.00379, yielding an average RMSE of 17.851, which is almost identical to the results obtained with ordinary linear regression. Although there is a strong correlation between some of the predictor variables, the use of regularization did not significantly improve the model’s predictive ability in this study.
+
+
+### Pruned decision tree
+
+```{r tune-tree}
+tree_res <- partA$cv_summary |> filter(model == "Pruned decision tree") |>
+  mutate(cp = as.numeric(str_match(setting, "cost_complexity=([0-9.]+)")[, 2]))
+ggplot(tree_res, aes(cp, mean_rmse)) + geom_line() + geom_point() + scale_x_log10() +
+  labs(title = "Pruned decision tree: CV RMSE by cost complexity",
+       x = "Cost complexity (log scale)", y = "Mean CV RMSE")
+```
+
+The results of the decision tree hyperparameter tuning demonstrate the relationship between model complexity and prediction error. When `cost_complexity` is very small, the model’s RMSE reaches approximately 19.63, which is even higher than that of the baseline. This may be because the decision tree is overly complex and has learnt the random fluctuations in the performance of some competitors in the training data, thereby leading to overfitting.
+
+As `cost_complexity` increased, the model’s prediction error decreased rapidly, reaching a minimum of 17.904 at `cost_complexity = 0.000390`. Upon further increasing this parameter, the RMSE began to rise again, indicating that excessive pruning may also cause the model to lose some useful information. Even after hyperparameter tuning, the predictive performance of a single decision tree remained slightly inferior to that of linear regression.
+
+
+### Random forest
+
+```{r tune-rf}
+rf_res <- partA$cv_summary |> filter(model == "Random forest") |>
+  mutate(mtry = as.numeric(str_match(setting, "mtry=([0-9]+)")[, 2]),
+         min_n = as.numeric(str_match(setting, "min_n=([0-9]+)")[, 2]),
+         trees = as.numeric(str_match(setting, "trees=([0-9]+)")[, 2]))
+ggplot(rf_res, aes(mtry, mean_rmse, color = factor(trees))) +
+  geom_line() + geom_point() + facet_wrap(~ paste("min_n =", min_n)) +
+  labs(title = "Random forest: CV RMSE by mtry, minimal node size and number of trees",
+       x = "mtry (predictors sampled at each split)", y = "Mean CV RMSE", color = "Trees")
+```
+
+Of the three hyperparameters in Random Forest, min_n has a relatively significant impact on model performance. When min_n = 20, the model’s prediction error rises markedly as mtry increases. In contrast, when min_n = 200, the model’s performance remains more stable across different mtry values, particularly when mtry is high.
+
+I believe this may be related to the randomness inherent in the individual performances of CS:GO players. When decision trees are allowed to continue splitting smaller sample groups, the model may overfit to the occasional extreme performances of certain players. Increasing `min_n` can limit this to some extent.
+
+The best-performing combination of parameters is mtry = 5, min_n = 200 and trees = 300, with a corresponding average RMSE of 17.839. Furthermore, From the graph, the improvement in predictive performance is very limited when the number of decision trees is increased from 200 to 300.
+
+### Boosted trees
+
+```{r tune-gb}
+gb_res <- partA$cv_summary |> filter(model == "Boosted trees") |>
+  mutate(learn_rate = as.numeric(str_match(setting, "learn_rate=([0-9.]+)")[, 2]),
+         depth = as.numeric(str_match(setting, "tree_depth=([0-9]+)")[, 2]),
+         trees = as.numeric(str_match(setting, "trees=([0-9]+)")[, 2]))
+ggplot(gb_res, aes(trees, mean_rmse, color = factor(depth))) +
+  geom_line() + geom_point(size = 1) + facet_wrap(~ paste("learn_rate =", learn_rate)) +
+  labs(title = "Boosted trees: CV RMSE by number of trees, tree depth and learning rate",
+       x = "Number of trees", y = "Mean CV RMSE", color = "Tree depth")
+```
+
+The hyperparameter tuning results for Boosted Trees reveal a clear relationship between the learning rate and the number of decision trees. When the learning rate is 0.02, the model’s prediction error gradually decreases as the number of decision trees increases, stabilising once the number of trees reaches approximately 600. By contrast, when the learning rate is 0.1, the model achieves good predictive results with a smaller number of decision trees; however, continuing to increase the number of decision trees actually causes the prediction error to rise. This phenomenon is particularly evident when the tree depth is 5, suggesting that a higher learning rate combined with an excessive number of decision trees may lead to overfitting.
+
+Furthermore, at lower learning rates, decision trees with depths of 3 and 5 both outperformed those with a depth of 1. This suggests that allowing the model to learn more complex relationships between variables may be beneficial for predicting competitor performance.
+
+Ultimately, the best-performing combination of parameters was learn_rate = 0.02, tree_depth = 5 and trees = 600, with a corresponding average RMSE of 17.835, which was also the lowest cross-validation error among all candidate models.
+
+
+
+# Best Models on the Testing Set
+
+## Test performance
+
+```{r test-performance}
+tp <- partA$test_pred
+best_two <- partA$fitted_best$model
+sst <- sum((tp$adr - mean(tp$adr))^2)
+test_metrics <- map_dfr(c(best_two, "Baseline"), function(m) {
+  pred <- if (m == "Baseline") tp$prior_adr_30d else tp[[m]]
+  tibble(Model = if (m == "Baseline") "Baseline (recent 30-day ADR)" else m,
+         RMSE = sqrt(mean((tp$adr - pred)^2)), MAE = mean(abs(tp$adr - pred)),
+         R_squared = 1 - sum((tp$adr - pred)^2) / sst)
+})
+test_metrics |> kable(digits = 3)
+```
+
+Based on the results of five-fold cross-validation, I selected the two best-performing models—Boosted Trees and Random Forest—re-trained them on the full training set using their respective optimal hyperparameters, and made predictions on the test set.
+
+The performance of both models on the test set was very close to the cross-validation results. Of the two, Boosted Trees remained the best-performing model, with an RMSE of 17.868 and an MAE of 14.062. Compared with the baseline model, which simply uses a player’s average ADR over the past 30 days, the RMSE and MAE were reduced by approximately 2.26 % and 2.43 % respectively. The Random Forest model’s predictive performance was also very close, with an RMSE of 17.888 and an MAE of 14.081.
+
+Although both models outperformed the baseline, their actual predictive capability remains relatively limited. The best-performing Boosted Trees model had an R² of only 0.052, whilst the predicted values differed from actual performance by an average of approximately 14 ADR points. For a professional player, a 14-point ADR difference is sufficient to reflect two distinctly different individual performances. This indicates that it remains difficult to accurately predict a player’s specific performance on the next map based solely on their recent match data.
+
+
+## How good are the predictions?
+
+```{r test-scatter, fig.width=7, fig.height=6}
+best_model <- best_two[1]
+ggplot(tp, aes(x = .data[[best_model]], y = adr)) +
+  geom_bin_2d(bins = 50) + scale_fill_viridis_c(trans = "log10") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "red") +
+  coord_equal(xlim = c(20, 140), ylim = c(0, 180)) +
+  labs(title = paste(best_model, ": predicted vs. actual test ADR"),
+       subtitle = "Red dashed line: perfect prediction",
+       x = "Predicted ADR", y = "Actual ADR", fill = "Records")
+```
+
+From the comparison chart of predicted ADR versus actual ADR, most predicted values cluster around the overall average ADR, whilst players’ actual performance exhibits a wider range of variation. Even when the model produces very similar predictions for two players, there may still be significant differences in their final actual performance.
+
+This phenomenon also explains why the model’s R² is relatively low. Using players’ past match data, the model is able to estimate their typical performance level to a certain extent, but it is difficult to predict in advance whether a player will perform particularly well or particularly poorly on the next map. This is consistent with my initial impressions when watching CS:GO matches: even professional players who have been performing very consistently recently may experience significant fluctuations in performance on a particular map.
+
+
+```{r test-groups}
+tp |>
+  mutate(history = cut(prior_maps_30d, c(4, 9, 19, Inf), labels = c("5-9", "10-19", "20+"))) |>
+  group_by(`Recent maps (30 days)` = history) |>
+  summarise(Records = n(),
+            `Baseline RMSE` = sqrt(mean((adr - prior_adr_30d)^2)),
+            `Best model RMSE` = sqrt(mean((adr - .data[[best_model]])^2)),
+            .groups = "drop") |>
+  mutate(`Improvement (%)` = 100 * (`Baseline RMSE` - `Best model RMSE`) / `Baseline RMSE`) |>
+  kable(digits = 2)
+```
+
+To gain a better understanding of the circumstances in which machine learning models can be most helpful, I divided the test set into three distinct groups based on the number of maps each player had competed on over the past 30 days, and compared the predictive performance of Boosted Trees and the Baseline for each group.
+
+The results showed that when players had a match history of only 5 to 9 maps over the past 30 days, Boosted Trees reduced the RMSE by 4.47 % compared to the Baseline. When the number of historical maps increased to 10 to 19, the improvement fell to 2.17 %. For players with a historical record of at least 20 maps, the model provided an improvement of only 0.90 %.
+
+One possible explanation is that, when the number of historical matches is small, a player’s average ADR is more susceptible to being influenced by one or two outlier performances. In such cases, the model can utilise other historical information to adjust the prediction results. As the number of matches increases, a player’s recent average ADR gradually provides a more stable estimate, and consequently, the additional improvement provided by the machine learning model diminishes.
+
+
+```{r bootstrap-ci}
+# 95% bootstrap confidence intervals for the test-set improvement over the
+# baseline. Matches (not single records) are resampled, because records from
+# the same match are not independent.
+match_boot <- function(df, pred_a, pred_b, B = 2000, seed = 131) {
+  per_match <- df |>
+    mutate(se_a = (adr - .data[[pred_a]])^2, se_b = (adr - .data[[pred_b]])^2) |>
+    group_by(match_id) |> summarise(n = n(), sa = sum(se_a), sb = sum(se_b), .groups = "drop")
+  set.seed(seed)
+  stats <- replicate(B, {
+    i <- sample.int(nrow(per_match), replace = TRUE)
+    n <- sum(per_match$n[i])
+    ra <- sqrt(sum(per_match$sa[i]) / n); rb <- sqrt(sum(per_match$sb[i]) / n)
+    c(diff = rb - ra, pct = 100 * (rb - ra) / rb)
+  })
+  ra <- sqrt(sum(per_match$sa) / sum(per_match$n)); rb <- sqrt(sum(per_match$sb) / sum(per_match$n))
+  tibble(estimate_rmse_reduction = rb - ra,
+         ci_low = quantile(stats["diff", ], 0.025), ci_high = quantile(stats["diff", ], 0.975),
+         estimate_percent = 100 * (rb - ra) / rb,
+         pct_ci_low = quantile(stats["pct", ], 0.025), pct_ci_high = quantile(stats["pct", ], 0.975))
+}
+map_dfr(best_two, function(m)
+  match_boot(tp, m, "prior_adr_30d") |> mutate(model = m, .before = 1)) |>
+  kable(digits = 3, caption = "Test-set RMSE reduction relative to the baseline (95% match-bootstrap CI)")
+```
+
+To assess whether the model’s improvement in prediction relative to the baseline was stable, I used the Bootstrap method to calculate the 95 % confidence interval for the RMSE improvement. Given that the performances of different players within the same match may be correlated, I chose to use the entire match as the sampling unit, conducting 2,000 with-replacement samples and recalculating the RMSE difference between the model and the baseline after each sample.
+
+The results show that Boosted Trees reduced the RMSE by 2.26% compared to the Baseline, with a corresponding 95% confidence interval of 1.91% to 2.58%. Random Forest reduced the RMSE by 2.14%, with a corresponding 95% confidence interval of 1.78% to 2.49%. Neither confidence interval included zero, providing statistical evidence of the predictive improvement of both models relative to the Baseline.
+
+However, even when considering the upper limit of the confidence intervals, the predictive improvement of both models remained below 3 %. Therefore, whilst machine learning models are capable of improving predictive outcomes, the value of such improvements in practical applications remains relatively limited.
+
+## Variable importance
+
+```{r importance}
+if (!is.null(partA$importance)) {
+  partA$importance |>
+    group_by(model) |>
+    mutate(importance = 100 * importance / max(importance)) |>
+    slice_max(importance, n = 10) |>
+    ungroup() |>
+    ggplot(aes(x = importance, y = reorder(variable, importance))) +
+    geom_col(fill = "#247BA0") + facet_wrap(~ model, scales = "free_y") +
+    labs(title = "Variable importance in the final tree-based model(s)",
+         subtitle = "Scaled so the most important predictor = 100",
+         x = "Relative importance", y = NULL)
+}
+```
+
+To understand which information the models primarily rely on to predict players’ performance, I further compared the importance of the various predictor variables in Boosted Trees and Random Forest. For each model, I set the score of the most important predictor variable to 100 and used this value to make a relative comparison of the importance of the other variables.
+
+Both models treated the player’s average ADR over the past 30 days as the most important predictor variable; in Boosted Trees in particular, the importance of this variable was significantly higher than that of the others. This result is consistent with the findings from previous model comparisons. As a player’s recent average ADR already contains a wealth of useful predictive information, the improvement in predictive power remains relatively limited even when additional variables are incorporated and more complex models are employed.
+
+A player’s recent average ADR on a specific map ranked second in both models. Furthermore, Rating, K/D, KAST and the standard deviation of ADR also carried relatively high importance in the Random Forest model. These variables all reflect a player’s recent individual performance from different perspectives.
+
+However, there is a strong correlation between the average ADR on a specific map and the overall average ADR; therefore, it is not possible to determine solely on the basis of variable importance whether map history provides additional predictive information. To further address this question, I will compare the model performance with and without map history variables in subsequent analyses.
+
+
+
+
+# Robustness Check: Predicting the Future
+
+In my previous analysis, I compared the predictive performance of different models by randomly splitting the training and test sets. However, CS:GO match data exhibits a clear temporal sequence. In practical forecasting, we can only predict future performance based on past match data, whilst random splitting may result in the model using match data from December to predict matches in March of the same year.
+
+Furthermore, although the predictor variables for each record only utilised information prior to the match date, the results of some matches in the test set were still incorporated into the construction of historical features for subsequent training records. Therefore, to gain a better understanding of how the model performs when predicting future matches in practice, I retrained and re-evaluated the model in chronological order.
+
+In this section, I will also compare models that include and exclude historical information for specific maps, to investigate whether a player’s historical performance on a particular map can provide additional predictive information beyond their overall recent form.
+
+
+## Chronological Split and Model Selection
+```{r partB-cv}
+# Part B tuning uses January-October only (grouped, stratified 5-fold CV).
+partB$best_by_model |>
+  select(Model = model, `Best setting` = setting, `CV RMSE` = mean_rmse,
+         `Std. error` = std_err) |>
+  kable(digits = 3, caption = "Part B: best setting of each model, tuned on January-October only")
+partB$chosen |> select(Model = model, Setting = setting) |>
+  kable(caption = "Two model types carried forward (best two in January-October CV)")
+tibble(development_records = partB$dev_n, chronological_test_records = partB$test_n) |> kable()
+```
+
+I used 87,496 records from January to October 2019 as the training set, and reserved 19,393 records from November to December as the final test set.
+
+As the previously randomly split training set contained some match data from November and December, directly using the hyperparameters selected earlier might have allowed future match information to influence model selection. Therefore, I re-ran five-fold cross-validation and hyperparameter tuning using only the data from January to October, whilst continuing to group by match ID and stratify by average ADR.
+
+Following the re-tuning, Boosted Trees and Random Forest remained the two best-performing models, with average RMSEs of 17.883 and 17.889 respectively. The optimal number of decision trees for Boosted Trees was reduced from 600 to 500, whilst the optimal parameters for Random Forest remained unchanged. Both models will be used for the subsequent time-series validation.
+
+
+## Expanding-Window Validation
+```{r partB-monthly}
+options(knitr.kable.NA = "-")
+mB <- partB$monthly |>
+  mutate(label = if_else(model == "Baseline", "Baseline", paste(model, "-", features)))
+ggplot(mB, aes(month, rmse, color = label, group = label)) +
+  geom_line() + geom_point() +
+  labs(title = "Expanding-window validation: RMSE by month",
+       x = "Validation month", y = "RMSE", color = NULL) +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+mB |> group_by(Model = label) |>
+  summarise(`Mean monthly RMSE` = mean(rmse), `Mean monthly MAE` = mean(mae),
+            `Months beating baseline` = NA_integer_, .groups = "drop") -> mB_sum
+base_by_month <- mB |> filter(model == "Baseline") |> select(month, base = rmse)
+mB_sum$`Months beating baseline` <- sapply(mB_sum$Model, function(l)
+  if (l == "Baseline") NA_integer_ else
+    sum(mB |> filter(label == l) |> left_join(base_by_month, by = "month") |>
+          with(rmse < base)))
+mB_sum |> arrange(`Mean monthly RMSE`) |> kable(digits = 3)
+```
+
+To observe whether the model’s predictive performance remained stable across different time periods, I employed the expanding window validation method. Starting from April 2019, I trained the model using all match data up to that month, and then predicted the players’ performance for the following month. For example, I first used data from January to March to predict April, and then used data from January to April to predict May. This process continued until October, resulting in a total of seven monthly validation runs.
+
+In each monthly validation, I compared Boosted Trees and Random Forest models—one incorporating and one excluding specific map history information—and used the players’ average ADR over the past 30 days as the baseline.
+
+The results show that, although there was some fluctuation in prediction error across different months, all four model configurations outperformed the Baseline across all seven months. Among these, the Boosted Trees model incorporating map history performed best, with an average monthly RMSE of 17.742, whilst the Baseline had an average monthly RMSE of 18.132.
+
+Furthermore, the line chart reveals that the prediction errors for the same model are very similar whether map history information is included or excluded. This suggests that the advantage of machine learning models over the Baseline remains relatively stable across different months, whilst historical performance on specific maps may provide only a small amount of additional predictive information.
+
+
+## Map-Specific History Ablation Study
+```{r partB-ablation}
+# Map-history ablation on the April-October walk-forward (development period):
+# RMSE reduction from adding the three map-history predictors, pooled over the
+# seven months, with a 95% match-bootstrap CI (positive = map history helps).
+wf <- partB$walk_forward_preds
+map_dfr(partB$chosen$model, function(m)
+  match_boot(wf, paste(m, "| With map history"), paste(m, "| Without map history")) |>
+    mutate(model = m, .before = 1)) |>
+  kable(digits = 4, caption = "Gain from map history, April-October walk-forward")
+partB$final_spec |> select(Model = model, Setting = setting, `Feature set used` = features) |>
+  kable(caption = "Final models for the November-December test (feature set chosen on the walk-forward)")
+```
+
+To answer the question of whether historical performance on a specific map can provide additional predictive information, I conducted ablation experiments. Whilst keeping the model type, hyperparameters and other predictor variables constant, I removed three variables: the player’s average ADR over the past 30 days on the specific map, the number of matches played, and whether there was a lack of historical data for that map. The name of the current match’s map was retained in the model.
+
+Based on the validation results from April to October, incorporating map history reduced the RMSE of the Boosted Trees by 0.0058, representing a relative improvement of just 0.0326 %, with a corresponding 95 % bootstrap confidence interval of –0.0017 % to 0.0680 %. The RMSE for the Random Forest model decreased by 0.0176, representing a relative improvement of 0.0992 %, with a corresponding 95 % confidence interval ranging from 0.0478 % to 0.1504 %.
+
+Although the confidence interval for the Random Forest does not include zero, the prediction improvement for both models is less than 0.1 %. Therefore, even if historical performance on a specific map contains some additional predictive information, the value of this information in actual predictions is very limited.
+
+This result may be related to findings from the previous exploratory data analysis. Approximately 45.4 % of records had only two or fewer corresponding map history entries within the past 30 days; consequently, the average ADR on a specific map is highly susceptible to the performance in individual matches. Furthermore, there is a certain correlation between a player’s performance on a specific map and their overall recent performance. Given that the model already accounts for the player’s overall form, the new information that map history can provide is likely to be very limited.
+
+
+Although the predictive improvement provided by map history information is very limited, both models achieved a slightly lower validation RMSE when these variables were retained. Consequently, I retained these three map history variables in the final Boosted Trees and Random Forest models. The selection of model types, hyperparameters and predictor variables was completed prior to using the final test set.
+
+
+## Final Chronological Test
+```{r partB-test}
+partB$test |>
+  mutate(Model = if_else(model == "Baseline", "Baseline", paste(model, "-", features)),
+         `Improvement over baseline (%)` =
+           100 * (rmse[model == "Baseline"] - rmse) / rmse[model == "Baseline"]) |>
+  select(Model, RMSE = rmse, MAE = mae, Records = n, `Improvement over baseline (%)`) |>
+  arrange(RMSE) |> kable(digits = 3, caption = "Chronological test: train Jan-Oct, test Nov-Dec 2019")
+```
+
+After determining the hyperparameters and predictor variables for the final model, I retrained both models using the entire development dataset covering January to October 2019, and made predictions for the 19,393 records from November to December.
+
+Boosted Trees achieved the lowest RMSE and MAE on the final test set, at 17.650 and 13.874 respectively. Compared with the Baseline’s 18.030 and 14.178, its RMSE was reduced by approximately 2.11 %. The Random Forest achieved an RMSE of 17.689 and an MAE of 13.908, representing a reduction in RMSE of approximately 1.89 % compared with the Baseline.
+
+These results are fairly close to those obtained from the previous random data split. In the random split, Boosted Trees reduced the RMSE by approximately 2.26 % compared to the Baseline, whilst after testing in chronological order, this improvement stood at 2.11 %. This indicates that when using past competition data to predict future performance, machine learning models are still able to provide a certain predictive advantage, although the extent of this improvement remains limited.
+
+
+```{r partB-bootstrap}
+# Final chronological test: the two final models vs. the baseline, 95% match-bootstrap CI.
+tpB <- partB$test_preds
+map_dfr(partB$final_spec$model, function(m)
+  match_boot(tpB, m, "prior_adr_30d") |> mutate(model = m, .before = 1)) |>
+  kable(digits = 3, caption = "November-December test: RMSE reduction vs. baseline (95% match-bootstrap CI)")
+```
+
+Finally, I used a match-level bootstrap to evaluate how much each model improved over the baseline on the final chronological test set.
+
+The RMSE for Boosted Trees was reduced by 2.11 %, with a corresponding 95 % confidence interval of 1.79 % to 2.44 %. The RMSE for Random Forest was reduced by 1.89 %, with a corresponding 95 % confidence interval of 1.57 % to 2.23 %. Neither confidence interval includes zero, providing further statistical evidence to support the conclusion that machine learning models are capable of outperforming the recent average ADR when predicting future matches.
+
+However, even when considering the upper bounds of the confidence intervals, the predictive improvement for both models remains below 2.5 %. This further illustrates that it is difficult to accurately predict performance on the next map based solely on players’ recent individual match data.
+
+
+
+
+# Conclusion
+
+In this study, I used 106,889 player-map records from professional CS:GO matches in 2019 to attempt to predict players’ ADR on the next map based on their overall performance over the previous 30 days and their performance on specific maps. After comparing five different machine learning models, I found that all models outperformed the baseline—which simply used the player’s recent average ADR—in cross-validation. Among these, Boosted Trees performed best, reducing the RMSE by 2.26 % on a randomly split test set. When I retrained the model chronologically to predict matches over the next two months, the RMSE was still reduced by 2.11 %. However, when historical performance on specific maps was incorporated, the RMSE for Boosted Trees and Random Forest decreased by only 0.0326 % and 0.0992 % respectively, indicating that this information provides very limited additional predictive value beyond the players’ overall recent performance.
+
+Throughout the study, the performance gap between the different models was different from what I thought. The difference in RMSE between Boosted Trees and the simplest linear regression in cross-validation was merely 0.016. By contrast, the number of matches a player has recently participated in appears to be a more significant factor. When a player had played only 5 to 9 maps in the past 30 days, Boosted Trees achieved a 4.47 % improvement in prediction accuracy compared to the Baseline; however, when the number of historical maps reached 20 or more, this improvement was only 0.90 %. I believe this may be related to the phenomenon of mean reversion, as a smaller match history is more susceptible to the influence of a few outlier performances. Nevertheless, even the best-performing model achieved an R² of only 0.052 on the random test set, and the mean absolute error on the final time test set remained close to 14 ADR points. This suggests that while we can make some judgements about a player’s recent form based on historical data, it remains difficult to predict exactly how well they will perform on the next map.
+
+However, this study still has some limitations. First, ADR only measures the damage dealt by a player and cannot fully reflect a player’s contribution to the team. Furthermore, the current model does not take into account the strength of opponents, the overall form of the team, or the different roles players assume within the team (such as switching from rifleman to sniper or taking on a commanding role), all of which may influence a player’s individual performance (in particular, some players may perform exceptionally well against specific opponents, such as their former teams). In the future, I hope to incorporate more information relating to the match environment, compare historical windows of varying lengths, and demonstrate the uncertainty in player performance through prediction intervals. Returning to the Major Pick’Em competition that initially sparked my interest in this topic, whilst this study does not directly predict the outcome of matches, there remains a considerable degree of uncertainty even when the scope is narrowed to predicting a player’s performance on a single map.
+
+# References and AI Assistance
+
+**Data.** mateusdmachado. (2020). *CS:GO Professional Matches* [Data set]. Kaggle. Data originally scraped from HLTV.org. https://www.kaggle.com/datasets/mateusdmachado/csgo-professional-matches
+
+**Background.** HLTV.org, statistics definitions for ADR, KAST and HLTV rating: https://www.hltv.org
+
+**Software.** R, with the `tidyverse`, `rsample`, `recipes`, `glmnet`, `rpart`, `ranger`, `gbm` and `knitr` packages.
+
+**AI assistance.**I used both, OpenAI ChatGPT/Codex generated initial versions of the data-preparation and historical-feature code, including the automated leakage checks. Anthropic's Claude helped restructure the analysis to meet the course rubric: the stratified split and cross-validation, the five tuned model types in  `02_models.R`, and the chronological robustness check.I wrote all the text sections by hand myself, then used AI to check for any mistakes or parts that needed further explanation, but not for writing or paraphrase.
+
+# Reproducibility {-}
+
+
+Detailed instructions for reproducing the analysis are provided in `README.txt`. The saved results are included in the submission, so the report can be knitted directly without rerunning the models.
+
+```{r session-info}
+sessionInfo()
+```
